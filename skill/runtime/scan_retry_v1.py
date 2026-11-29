@@ -6,6 +6,32 @@ import unicodedata
 from unittest.mock import patch
 
 
+def display_key(s):
+    """Fold full/half-width keyboard and kana forms, not unrelated digits or symbols."""
+    s=str(s)
+    if s.isascii():return s
+    def convert(ch):
+        d=unicodedata.decomposition(ch)
+        return chr(int(d.split()[1],16)) if d.startswith(('<wide>','<narrow>')) else ch
+    out=''.join(convert(ch) for ch in s)
+    return unicodedata.normalize('NFC',out) if out!=s else s
+
+
+def width_lookup(fn,rows,label,*args,**kwargs):
+    if not rows or not isinstance(label,str):return fn(rows,label,*args,**kwargs)
+    wanted=display_key(label)
+    view=[(display_key(s),x,y) for s,x,y in rows]
+    if wanted==label and all(v[0]==r[0] for v,r in zip(view,rows)):
+        return fn(rows,label,*args,**kwargs)
+    duplicates={}
+    for (t,x,y),raw in zip(view,rows):
+        if t==wanted:duplicates.setdefault((x,y),set()).add(str(raw[0]))
+    if len(duplicates)>1 and len(set().union(*duplicates.values()))>1:
+        hits={p for (t,x,y) in view if t==wanted and (p:=fn([(t,x,y)],wanted,*args,**kwargs))}
+        if len(hits)!=1:return None
+    return fn(view,wanted,*args,**kwargs)
+
+
 def norm(s):
     return re.sub(r'\s+','',unicodedata.normalize('NFKC',str(s)).upper()).translate(
         str.maketrans('‐‑‒–—―－','-------'))
@@ -127,14 +153,14 @@ def boundary(app):
         return result
     def matcher(fn,region):
         def lookup(rows,label,*a,**kw):
-            direct=fn(rows,label,*a,**kw)
+            direct=width_lookup(fn,rows,label,*a,**kw)
             if direct or not last or last[0] is not rows or not isinstance(label,str):return direct
-            key=(label,region)
+            key=(display_key(label),region)
             if key not in last[2]:
                 extra=recover(app,last[1],rows,target=label,roi=region,cache=last[2])
                 hits={(x,y) for s,x,y in extra[len(rows):] if norm(s)==norm(label)}
                 last[2][key]=extra if len(hits)==1 else rows
-            return fn(last[2][key],label,*a,**kw)
+            return width_lookup(fn,last[2][key],label,*a,**kw)
         return lookup
     from ark_modules.vision import Vision,RuntimeVisionPort
     vr=Vision.read
@@ -166,15 +192,16 @@ def boundary(app):
 def roster_grid(rows):
     from paradox_simulation_v1 import sorted_roster
     roster=sorted_roster(rows)
-    if not roster or roster['drawer']:return False
+    if roster and roster['drawer']:return False
+    if not roster and not any(norm(t)=='等级' and 1150<x<1430 and 10<y<90 for t,x,y in rows):return False
     if not any(norm(t)=='稀有度' and 1370<x<1560 and 10<y<90 for t,x,y in rows):return False
     if any(any(w in norm(t) for w in ('确认','是否','取消','正在提交','网络异常','获得物资'))
            for t,_,_ in rows):return False
     cards=[]
     for y in (493,972):
         levels=[x for t,x,v in rows if abs(v-y)<16 and re.fullmatch(r'[1-9]\d?',norm(t))]
-        tags=[x for t,x,v in rows if 9<v-y<38 and re.fullmatch(r'ORIG|[A-Z]{2,4}[XYDΔ]',norm(t))]
-        names=[x for t,x,v in rows if 36<v-y<80 and re.search(r'[\u4e00-\u9fff]',str(t))]
+        tags=[x for t,x,v in rows if 9<v-y<38 and re.fullmatch(r'SKILL|ORIG|[A-Z]{2,4}[-]?[XYDΔ]',norm(t))]
+        names=[x for t,x,v in rows if 36<v-y<80 and re.search(r'[\u4e00-\u9fffA-Za-z]',str(t))]
         matched=sorted(x for x in levels if any(35<b-x<95 for b in tags) and any(60<n-x<155 for n in names))
         if len(matched)>=3 and matched[-1]-matched[0]>360:return True
         cards.append({x for x in levels if any(60<n-x<155 for n in names)})
@@ -182,7 +209,7 @@ def roster_grid(rows):
     # on most cards. The same columns of level/name pairs on TWO rows and the
     # active profession filter identify the roster without any one badge/name.
     roles={'先锋','近卫','重装','狙击','术师','医疗','辅助','特种'}
-    if not any(norm(t) in roles and 1760<x<1920 and 20<y<95 for t,x,y in rows):return False
+    if not any(norm(t).strip('▼▽≡三=') in roles|{'职业','職業'} and 1745<x<1920 and 20<y<95 for t,x,y in rows):return False
     aligned=sorted(x for x in cards[0] if any(abs(x-b)<=15 for b in cards[1]))
     # The observed grid pitch is about 240 px, irrespective of horizontal scroll.
     return any(220<b-a<260 and 220<c-b<260 for a,b,c in zip(aligned,aligned[1:],aligned[2:]))

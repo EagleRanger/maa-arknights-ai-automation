@@ -210,15 +210,50 @@ def extra(session, inputs, context, previous, task):
 
 
 def binding(task):
+    spec,handler=_binding(task)
+    if task in {'module.one','module.bulk','module.audit','module.resolve','operator.modules','operator.paradox.prepare'}:
+        def domain(session,inputs,context,previous,operation):
+            from operator_training_return_v1 import operator_scope
+            with operator_scope(session.app):
+                if 'mission_supply' in inputs:
+                    from unittest.mock import patch
+                    from pathlib import Path
+                    from account_progress_v1 import AccountProgress
+                    from module_mission_supply_v1 import checked_policy
+                    policy=checked_policy(task,inputs)
+                    book=AccountProgress(Path(session.app.BASE)/'runtime_state/accounts',policy['account'])
+                    policy['journal']=str(book.folder/('mission_supply_'+policy['request_id']+'.json'))
+                    with patch.object(session.app,'module_mission_supply',policy,create=True):
+                        return handler(session,{k:v for k,v in inputs.items() if k!='mission_supply'},context,previous,operation)
+                return handler(session,inputs,context,previous,operation)
+        return spec,domain
+    return spec,handler
+
+
+def _binding(task):
     if task == 'spa.badges':
         from stronghold_badges_trial_v1 import run
         return Operation(task,'exploration','badges',('ocr','shot','_maa_install_root')),run
     if task in ('module.one','operator.modules'):
         from operator_module_queue_v1 import one_module
-        return Operation(task,'operators','modules',('ocr','shot','tap','goto_main_menu')),one_module
+        def single_or_queue(session,inputs,context,previous,operation):
+            if operation=='module.one' and inputs.get('prepare') is True:
+                from module_inventory_v1 import prepared_one
+                return prepared_one(session,inputs,context,previous,operation)
+            return one_module(session,{k:v for k,v in inputs.items() if k!='prepare'},context,previous,operation)
+        return Operation(task,'operators','modules',('ocr','shot','tap','goto_main_menu')),single_or_queue
+    if task in ('module.audit','module.bulk'):
+        from module_inventory_v1 import census
+        return Operation(task,'operators','modules',('ocr','shot','goto_main_menu')),census
+    if task=='module.resolve':
+        from module_inventory_v1 import resolve_named
+        return Operation(task,'operators','modules',('ocr','shot','goto_main_menu')),resolve_named
+    if task=='operator.paradox.prepare':
+        from paradox_batch_v1 import named_module
+        return Operation(task,'operators','paradox',('_maa_install_root','ocr','shot','tap','wait')),named_module
     if task == 'operator.paradox':
-        from paradox_simulation_v1 import one_module
-        return Operation(task, 'operators', 'paradox', ('_maa_install_root','ocr','tap','wait','_fetch_prts_json')), one_module
+        from paradox_batch_v1 import batch_module
+        return Operation(task, 'operators', 'paradox', ('_maa_install_root','ocr','tap','wait','_fetch_prts_json')), batch_module
     if task == 'mainline.stage':
         def mainline(session, inputs, context, previous, operation):
             from copy import deepcopy

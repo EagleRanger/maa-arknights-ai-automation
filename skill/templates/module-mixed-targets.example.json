@@ -1,0 +1,7 @@
+{
+  "targets": [
+    {"operator": "蕾缪安", "branch": "DEA-Y", "target_level": 3},
+    {"operator": "新约能天使", "target_level": 1}
+  ],
+  "include_missions": true
+}

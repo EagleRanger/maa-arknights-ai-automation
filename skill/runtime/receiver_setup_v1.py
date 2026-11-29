@@ -345,6 +345,8 @@ def assembled(data, checked, main=None, root=ROOT, operations=()):
     previous = list(sys.argv)
     try:
         with selected_scope(selected, checked), ExitStack() as stack:
+            from daily_execution_vector_v1 import boundary as execution_vector, presentation
+            stack.enter_context(presentation())
             original_main = run_daily.main
             def final_consumer(*a, **k):
                 # Execute after all legacy wrappers have rebuilt argv/hooks.
@@ -363,7 +365,8 @@ def assembled(data, checked, main=None, root=ROOT, operations=()):
                      patch.object(app, '_consume_confirmed_red_expiring_potion', return_value=False, create=True):
                     if main is not None:
                         return main(app)
-                    with patch.object(run_daily, 'ENGINE_SHA256', sha(Path(root) / run_daily.ENGINE_FILE)):
+                    run_id=sys.argv[sys.argv.index('--run-id')+1] if '--run-id' in sys.argv else None
+                    with execution_vector(app,run_daily,run_id),patch.object(run_daily, 'ENGINE_SHA256', sha(Path(root) / run_daily.ENGINE_FILE)):
                         return original_main(*a, **k)
             stack.enter_context(patch.object(run_daily, 'main', final_consumer))
             stack.enter_context(patch.object(app, 'ENABLE_SSS_IN_FULL', data.get('enable_sss_in_daily') is True))

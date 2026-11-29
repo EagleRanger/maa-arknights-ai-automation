@@ -34,6 +34,19 @@ def steps(rows, prior_keys=()):
     return rows
 
 
+def selected_result(state):
+    """Use only the current owner's requested keys and their real returned results."""
+    rows=[];results=state.get('results') or {}
+    for step in state.get('requested_steps') or []:
+        r=results.get(step['key']) or {}
+        same=r.get('task')==step['task']
+        status=r.get('status') if same else 'unverified'
+        passed=(status=='succeeded' and bool(r.get('evidence'))) or (
+            status=='skipped' and bool(r.get('evidence')) and (r.get('data') or {}).get('skip_verified') is True)
+        rows.append(dict(key=step['key'],task=step['task'],status=status,verified=passed))
+    return dict(run_id=state['run_id'],steps=rows,business_complete=bool(rows) and all(r['verified'] for r in rows))
+
+
 def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sleep):
     from ark_host.environment import EnvironmentOwner
     from ark_modules.core import ReceiptStore
@@ -108,6 +121,7 @@ def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sl
             state['results'][key] = dict(asdict(result), task=task)
             state['module_results'].append(dict(task=task, result=asdict(result)))
             state['in_flight']=None
+            state['execution_vector']=selected_result(state)
             sink.save(state)
             if result.status in ('unknown', 'interrupted'):
                 raise ValueError('本模块效果未知，请AI先对账，不继续依赖动作')
@@ -241,11 +255,13 @@ def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sl
     finally:
         state['controller_released'] = owner.release()
         state['finished_at'] = datetime.now(timezone.utc).isoformat()
+        state['execution_vector']=selected_result(state)
+        state['business_complete']=state['execution_vector']['business_complete']
         sink.save(state)
         pointer_path = Path(app.BASE) / 'runtime_state/public_receiver_owner.json'
         if state['controller_released'] and pointer_path.exists() and read(pointer_path).get('run_id') == run_id:
             pointer_path.unlink()
-    return 0 if state.get('cleanup_verified') else 2
+    return 0 if state.get('cleanup_verified') and state.get('business_complete') else 2
 
 
 def submit(out, command):

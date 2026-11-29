@@ -10,7 +10,7 @@
 | 保全派驻 | `sss` | [自动编队、战斗与周期奖励](sss-formation-bridge.md)连起来执行。 |
 | 肉鸽 / 生息演算 | `roguelike` / `reclamation` | 分清刷分、已有奖励和肉鸽加点，见[分主题参数](roguelike-rewards.md)。 |
 | 卫戍积分 / 策略角标 | `stronghold` / `stronghold-badges` | [积分](stronghold-protocol.md)与[角标](hard-trial-review.md)分开；不接收未实现的自选阵容或难度。 |
-| 悖论模拟 | `paradox` | [自动找一名未通过者](paradox-simulation.md)，不附带培养。 |
+| 悖论模拟 | `paradox` | [单名或清理全部已开放未通者](paradox-simulation.md)，不附带培养。 |
 | 技能专精 / 干员模组 | `training` / `module` | [按账号选择](operator-and-voucher-interfaces.md)。点名只做该人；模组默认一阶。 |
 | 凭证交易所 | `vouchers` | 查看、黄票预算或具名红票兑换；不把预算当购买。 |
 | 主线 | `mainline` | 指定普通关，当前公开入口适配第 1 至 9 章；不自动扫旧章节。 |

@@ -13,6 +13,15 @@ import time
 TASKS={'committee':'MiniGame@WartimePressCommittee@Begin',
        'green':'GreenTicket@Store@Begin','yellow':'YellowTicket@Store@Begin'}
 
+def _paradox_run_marker(out,chain,task,status,timeout):
+    """Two small snapshots only. No GUI, screenshot or gameplay success implied."""
+    if chain!='ParadoxCopilot' or not isinstance(task,int) or task<=0:return
+    from ark_host.cooperation_v1 import atomic_json
+    try:
+        atomic_json(out/'native_task_state.json',dict(status=status,chain=chain,taskid=task,
+            owner_pid=os.getpid(),transport='MaaCore.dll',updated_at=time.time(),timeout_seconds=timeout,
+            game_effect_verified=False))
+    except OSError:pass  # optional reporting must not cancel an active native task
 
 def run(app,kind,output,*,timeout=180):
     if kind not in TASKS:raise ValueError('unsupported utility')
@@ -21,7 +30,15 @@ def run(app,kind,output,*,timeout=180):
 
 def _submit(app,chain,params,kind,output,*,timeout):
     """Shared transport; caller owns page identity and the interpretation of effects."""
-    if chain not in ('Custom','ParadoxCopilot','StrongholdProtocol'):raise ValueError('unsupported native task')
+    if chain not in ('Custom','ParadoxCopilot','StrongholdProtocol','OperBox','OperProgress','Depot'):raise ValueError('unsupported native task')
+    if chain in ('OperBox','Depot') and params!={}:raise ValueError('inventory scan takes no development parameters')
+    if chain=='OperProgress':
+        plans=params.get('plans')
+        if (set(params)!={'plans'} or not isinstance(plans,list) or len(plans)!=1 or
+                not isinstance(plans[0],dict) or set(plans[0])!={'name','role','elite'} or
+                not plans[0]['name'] or plans[0]['role'] not in ('Warrior','Pioneer','Medic','Tank','Sniper','Caster','Support','Special')
+                or type(plans[0]['elite']) is not int or plans[0]['elite'] not in (1,2)):
+            raise ValueError('promotion must name one operator, role and promotion target')
     if app._maa_task_queue_running() is not False:raise ValueError('MAA queue owns device')
     out=Path(output);out.mkdir(parents=True,exist_ok=True)
     if (out/'callbacks.json').exists():raise ValueError('existing native run preserved')
@@ -67,6 +84,7 @@ def _submit(app,chain,params,kind,output,*,timeout):
         payload=json.dumps(params,ensure_ascii=False).encode('utf-8')
         task=core.AsstAppendTask(handle,chain.encode('ascii'),payload)
         if task<=0 or not core.AsstStart(handle):raise RuntimeError('native utility start failed')
+        _paradox_run_marker(out,chain,task,'native_started',timeout)
         deadline=time.monotonic()+timeout
         while not done.is_set() and time.monotonic()<deadline and core.AsstRunning(handle):time.sleep(.2)
         timed_out=not done.is_set() and bool(core.AsstRunning(handle))
@@ -82,4 +100,5 @@ def _submit(app,chain,params,kind,output,*,timeout):
             if core.AsstRunning(handle):raise RuntimeError('native utility stop unverified; preserve controller')
             core.AsstDestroy(handle)
         (out/'callbacks.json').write_text(json.dumps(events,ensure_ascii=False,indent=2),encoding='utf-8')
+        _paradox_run_marker(out,chain,locals().get('task'),'ended_check_callbacks_and_game',timeout)
         if cookie:cookie.close()

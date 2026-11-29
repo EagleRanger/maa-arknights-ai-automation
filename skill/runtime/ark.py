@@ -152,6 +152,14 @@ def run_task(args, *, internal=False):
             import os
             emit(offline(Path(os.environ.get('ARKNIGHTS_AUTO_BASE') or ROOT),task,inputs))
             return 0
+        if task=='vouchers.material.plan':
+            import os
+            from voucher_exchange_plan_v1 import POLICY,material_options
+            root=Path(os.environ.get('ARKNIGHTS_AUTO_BASE') or ROOT);path=root/POLICY
+            cfg=setup.read(path) if path.is_file() else {}
+            emit(dict(status='material_routes_preview',game_actions=0,resource_actions=0,
+                routes=material_options(root,cfg.get('account'),[inputs])))
+            return 0
         from voucher_exchange_plan_v1 import service
         emit(service(ROOT))
         return 0
@@ -231,11 +239,18 @@ def run_task(args, *, internal=False):
 
 def player_inputs(args):
     v=setup.read(args.inputs) if args.inputs else {}
-    for attr,key in [('operator','operator'),('branch','branch'),('level','target_level'),('action','action')]:
+    for attr,key in [('operator','operator'),('operators','operators'),('branch','branch'),('level','target_level'),('action','action')]:
         value=getattr(args,attr,None)
         if value is not None:
-            if args.task!='module' or key in v:raise ValueError('模组专用参数不能重复或用于其他目标')
+            if (args.task!='module' and not (args.task=='paradox' and key=='operator')) or key in v:
+                raise ValueError('目标参数不能重复或用于其他目标')
             v[key]=value
+    for flag,key in [('all','scope'),('limit','max_clears' if args.task=='paradox' else 'max_operators'),
+                     ('missions','include_missions'),('prepare','prepare'),('preset','preset')]:
+        val=getattr(args,flag,None)
+        if val is None:continue
+        if args.task not in ('paradox','module') or key in v:raise ValueError('参数不适用于该目标或重复')
+        v[key]='all' if flag=='all' else val
     return v
 
 
@@ -277,7 +292,11 @@ def main(argv=None):
     for n in ('plan','run','continue'):
         cmd=subs.choices[n]
         cmd.add_argument('--operator');cmd.add_argument('--branch');cmd.add_argument('--level',type=int)
+        cmd.add_argument('--operators',nargs='+',help='只处理点名的这批干员，按列出的顺序')
         cmd.add_argument('--action',choices=('list','add','next','develop','inspect'))
+        cmd.add_argument('--all',action='store_true',default=None)
+        cmd.add_argument('--limit',type=int);cmd.add_argument('--missions',action='store_true',default=None)
+        cmd.add_argument('--prepare',action='store_true',default=None);cmd.add_argument('--preset',choices=('zizai',))
     p=subs.add_parser('resume',help='按原会话回执续一个未执行的步骤；不重放已完成或不明操作')
     p.add_argument('--output',required=True);p.add_argument('--check-only',action='store_true')
     args = parser.parse_args(argv)

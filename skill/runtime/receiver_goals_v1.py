@@ -31,13 +31,13 @@ GOALS = (
          {'mode': 'rewards'}, '刷分mode=score并指定cycles；未覆盖兑换选择交AI'),
     Goal('stronghold-badges','卫戍协议刷策略角标（待测试）',{},'默认金色；一胜、最多一次尝试，非刷分'),
     Goal('stronghold', '新版卫戍协议刷取一轮积分并核验结果', {}, '沿原单轮宿主；不冒称已能自动清店'),
-    Goal('paradox', '自动找一名已开放且未通过的干员并打一次悖论模拟', {}, 'Beta；不指定干员，不培养；游戏结算单独核实'),
+    Goal('paradox', '打一个未通过的悖论模拟，或盘点本账号并连续清理', {}, '默认一次；--all 清已开放未通，--all --limit 3 核实三名。只看真实账号状态，不自动练级。'),
     Goal('training', '按指定干员和顺序完成技能专精培养', {},
          '使用本机培养计划；忙碌训练室保留，真实等级完成才推进，Beta'),
     Goal('module', '处理指定干员模组任务、解锁和目标等级',
-         {}, '无参数只看清单；--operator 点名只做该干员（默认一阶），--action add 入队，--action next 跑队列一项'),
+         {}, '无参数看计划；--action inspect 盘点本人持有和模组条件；--operator 点名按 --level 1/2/3 验收。--all 批量排除已开者；--preset zizai 可按挂机流优先；--prepare 才补精英等级，--missions 才执行已适配任务。'),
     Goal('vouchers', '凭证商店观察、整套黄票规划或具名红票兑换',
-         {'action': 'inspect'}, 'action为inspect/plan-yellow/chip-catalyst；绿黄票完整自动购买仍待接入'),
+         {'action': 'inspect'}, 'action 为 inspect/plan-yellow/chip-catalyst/material-routes；核价方案不等于已购买'),
     Goal('mainline', '推进用户指定的主线目标关卡',
          {'stage': '', 'layer': 'normal', 'max_attempts': 5},
          '当前公开核验适配第1至9章点名普通单关；范围由AI逐关调用，不自动重扫旧主线。高章难度切换尚未接入，不用默认层次替代'),
@@ -60,6 +60,17 @@ def describe(goal=None):
                 finish='自定义组合复用原模块会话；AI完成所选目标后调用finish，内部补收新增待办再退出')
         if row['id'] == 'stronghold':
             row['unsupported_options'] = '当前宿主未接入自定义干员/难度；带此类参数会明确拒绝，不执行默认策略替代'
+        if row['id']=='module':
+            row['examples']={'只查账号，不消费':'python ark.py run module --action inspect',
+                 '点名做任务并开三级':'python ark.py run module --operator 娜仁图亚 --level 3 --missions --prepare',
+                 '只处理点名的两人':'python ark.py run module --operators 干员甲 干员乙 --level 1 --missions',
+                 '挂机阵容优先，至多三名开一阶':'python ark.py run module --all --preset zizai --limit 3 --missions --prepare'}
+            row['verify']='按玩家所选等级验收。普通等级、精英阶段及模组阶数是三种数值；待核不等于未开。'
+        if row['id']=='paradox':
+            row['examples']={'一个未通':'python ark.py run paradox','清理已开放未通':'python ark.py run paradox --all',
+                 '先核三名':'python ark.py run paradox --all --limit 3',
+                 '明确为一人补开通条件':'python ark.py run paradox --operator 暗索 --prepare'}
+            row['verify']='以真实账号、未通状态和结算为准；请求三名不代表全清。不会按模组门槛为悖论升到50或60。'
     return output
 
 
@@ -79,6 +90,10 @@ def compile_goal(goal, inputs):
         raise ValueError('当前卫戍单轮宿主尚未接入自定义阵容/难度参数；不丢弃用户选择后执行默认策略')
     direct = {'stronghold-badges':'spa.badges', 'module-queue':'operator.modules', 'paradox': 'operator.paradox', 'annihilation': 'weekly.annihilation',
               'stronghold': 'spa.trial', 'training': 'operator.training', 'mainline': 'mainline.stage'}
+    if goal=='paradox' and ('operator' in value or 'prepare' in value):
+        if set(value)!={'operator','prepare'} or value.get('prepare') is not True or not isinstance(value.get('operator'),str) or not value['operator'].strip():
+            raise ValueError('点名补悖论门槛须同时指定 --operator 干员 --prepare；不与 --all 混用')
+        return 'operator.paradox.prepare',value
     if goal in direct:
         return direct[goal], value
     if goal == 'event':
@@ -119,15 +134,16 @@ def compile_goal(goal, inputs):
         return route(value)
     if goal == 'vouchers':
         action = value.pop('action', 'inspect')
-        task = {'inspect': 'vouchers.inspect', 'plan-yellow': 'vouchers.yellow.plan',
+        task = {'inspect': 'vouchers.inspect', 'plan-yellow': 'vouchers.yellow.plan','material-routes':'vouchers.material.plan',
                 'chip-catalyst': 'goal.red_catalyst'}.get(action)
         if not task:
-            raise ValueError('凭证目标为inspect/plan-yellow/chip-catalyst；不把未接通的绿黄票自动购买冒称可执行')
+            raise ValueError('凭证目标为inspect/plan-yellow/chip-catalyst/material-routes')
         return task, value
     raise ValueError('业务目标尚未接入')
 
 
 DAILY_MODULES = {
+    'paradox': (None, 'paradox'),
     'module': ('operator.modules', None),
     'module-queue': ('operator.modules', None),
     'startup': ('daily.startup', None),
@@ -165,6 +181,7 @@ def daily_steps(modules, prefix='requested'):
         if not isinstance(params, dict):
             raise ValueError('模块inputs须为JSON对象')
         task, public_goal = DAILY_MODULES[name]
+        if name=='module' and params:public_goal='module'
         if public_goal:
             task, params = compile_goal(public_goal, params)
         elif params:

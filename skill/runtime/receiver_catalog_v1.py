@@ -1,5 +1,6 @@
 """Internal operation registry. Public callers choose receiver_goals_v1 goals."""
 from dataclasses import asdict, dataclass
+import re
 
 
 @dataclass(frozen=True)
@@ -67,7 +68,11 @@ TASKS = (
         route='tool', notes='已有独立宿主；不包含自动清空功勋商店'),
     Capability('spa.rewards.inspect', '卫戍功勋商店和累计奖励只读识别', 'spa_rewards_state_v1',
         route='extension', notes='与spa.trial同一宿主观察；自动兑换仍待接入'),
-    Capability('operator.paradox', '自动选择并执行一个尚未通过的悖论模拟', 'paradox_simulation_v1:one_module', maturity='beta'),
+    Capability('operator.paradox', '当前账号悖论模拟单关或清理', 'paradox_batch_v1:batch_module', maturity='beta'),
+    Capability('operator.paradox.prepare','仅按点名干员的悖论实际门槛补练度后验证','paradox_batch_v1:named_module',maturity='beta'),
+    Capability('module.audit','只读盘点本人模组进度和门槛','module_inventory_v1:census',maturity='beta'),
+    Capability('module.resolve','从本服总表定位非预设具名模组','module_inventory_v1:resolve_named',maturity='beta'),
+    Capability('module.bulk','仅为未开过模组的干员按选定目标培养','module_inventory_v1:census',maturity='beta'),
     Capability('module.one','点名处理一名干员的目标模组','operator_module_queue_v1:one_module',maturity='beta'),
     Capability('module.add','把所选模组追加到本人队列','player_module_v1:offline',route='offline'),
     Capability('module.list','查看模组队列和推荐库','player_module_v1:offline',route='offline'),
@@ -81,6 +86,7 @@ TASKS = (
         maturity='beta', route='session-tool', notes='目前只适配怒潮凛冬HAM-X；目标2/3级，需新鲜前级页和报价'),
     Capability('vouchers.inspect', '只读绿票/黄票/红票商店状态', 'operator_optional_inspection_v1:vouchers'),
     Capability('vouchers.yellow.plan', '整套黄票寻访券月度预算规划，不购买', 'voucher_exchange_plan_v1:service', route='offline'),
+    Capability('vouchers.material.plan','按本地账号偏好查看缺材的兑换渠道，不购买','voucher_exchange_plan_v1:material_options',route='offline'),
     Capability('vouchers.green.native', 'MAA绿票原生兑换执行接口', 'maa_utility_custom_v1:run',
         maturity='beta-interface', route='extension', notes='本版未接完整预算/购买后核验，不纳入自动花票命令'),
     Capability('vouchers.yellow.native', 'MAA黄票原生兑换执行接口', 'maa_utility_custom_v1:run',
@@ -107,6 +113,15 @@ def describe(task=None):
 
 
 def validate(task, inputs):
+    if isinstance(inputs,dict) and 'mission_supply' in inputs:
+        from module_mission_supply_v1 import checked_policy
+        checked_policy(task,inputs)
+        return validate(task,{k:v for k,v in inputs.items() if k!='mission_supply'})
+    if task=='vouchers.material.plan':
+        if (not isinstance(inputs,dict) or set(inputs)!={'item_id','deficit'} or not isinstance(inputs['item_id'],str)
+                or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}',inputs['item_id']) or type(inputs['deficit']) is not int
+                or not 1<=inputs['deficit']<=999):raise ValueError('材料路线预览需要准确物品 ID 和正缺额')
+        return
     if task not in BY_ID:
         raise ValueError('没有这个任务；运行 python ark.py list 查看现有功能：' + task)
     row = BY_ID[task]
@@ -117,15 +132,55 @@ def validate(task, inputs):
     missing = [name for name in row.inputs if name not in inputs]
     if missing:
         raise ValueError('本任务缺参数：' + ', '.join(missing))
-    if task == 'operator.paradox' and inputs:raise ValueError('悖论单关不接收点名、次数或培养参数')
+    if task == 'operator.paradox':
+        from paradox_batch_v1 import options
+        options(inputs)
+    if task=='operator.paradox.prepare' and (set(inputs)!={'operator','prepare'} or inputs.get('prepare') is not True
+            or not isinstance(inputs.get('operator'),str) or not inputs['operator'].strip()):
+        raise ValueError('须明确指定悖论干员及培养')
     if task=='spa.badges':
         from stronghold_badges_trial_v1 import params
         params(inputs)
     if task=='operator.modules' and inputs:raise ValueError('队列只取本人计划；更改目标用选择器')
     if task=='module.one':
         from player_module_v1 import resolve
-        if set(inputs)!={'name','branch','module_title','target_level'} or resolve(dict(operator=inputs['name'],branch=inputs['branch'],module_title=inputs['module_title'],target_level=inputs['target_level']))!=inputs:
+        base={k:v for k,v in inputs.items() if k not in ('include_missions','mission_job','prepare')}
+        if set(base)!={'name','branch','module_title','target_level'} or resolve(dict(operator=inputs['name'],branch=inputs['branch'],module_title=inputs['module_title'],target_level=inputs['target_level']))!=base:
             raise ValueError('点名目标不完整或模组分支不一致')
+    if task in ('module.audit','module.bulk','module.one','module.resolve'):
+        if task=='module.resolve':
+            if (not isinstance(inputs.get('operator'),str) or not inputs['operator'].strip()
+                    or set(inputs)-{'operator','target_level','branch','module_title','prepare','include_missions','mission_job'}
+                    or any(not isinstance(inputs[k],str) or not inputs[k].strip() for k in ('branch','module_title') if k in inputs)):
+                raise ValueError('干员名或分支无效')
+        elif task!='module.one':
+            allowed={'preset','operator','operators'} if task=='module.audit' else {'target_level','prepare','include_missions','max_operators','preset','operators','targets'}
+            if set(inputs)-allowed:raise ValueError('不支持的批量或盘点参数')
+            if 'targets' in inputs:
+                goals=inputs['targets']
+                if ('operators' in inputs or not isinstance(goals,list) or not 1<=len(goals)<=999
+                    or any(not isinstance(g,dict) or set(g)-{'operator','branch','target_level'}
+                           or not isinstance(g.get('operator'),str) or not g['operator'].strip()
+                           or g['operator']!=g['operator'].strip()
+                           or ('target_level' in g and (type(g['target_level']) is not int or not 1<=g['target_level']<=3))
+                           or ('branch' in g and (not isinstance(g['branch'],str) or not
+                               re.fullmatch(r'[A-Z0-9]{2,6}-[A-ZΔ]',g['branch']))) for g in goals)
+                    or len({g['operator'] for g in goals})!=len(goals)):
+                    raise ValueError('逐人模组目标必须是唯一的干员、准确分支及一至三阶')
+            if 'operators' in inputs:
+                if 'operator' in inputs:raise ValueError('单人与多人名单不能混用')
+                names=inputs['operators']
+                if (not isinstance(names,list) or not names or len(names)>999
+                        or any(not isinstance(n,str) or not n or n!=n.strip() for n in names)
+                        or len(set(names))!=len(names)):
+                    raise ValueError('点名批量须给出不重复的干员名单')
+        if (any(type(inputs[k]) is not bool for k in ('prepare','include_missions') if k in inputs)
+            or 'target_level' in inputs and (type(inputs['target_level']) is not int or not 1<=inputs['target_level']<=3)
+            or 'max_operators' in inputs and (type(inputs['max_operators']) is not int or not 1<=inputs['max_operators']<=999)
+            or 'preset' in inputs and inputs['preset']!='zizai'
+            or 'operator' in inputs and (not isinstance(inputs['operator'],str) or not inputs['operator'].strip())
+            or 'mission_job' in inputs and (not inputs.get('include_missions') or not isinstance(inputs['mission_job'],str))):
+            raise ValueError('模组参数或资源范围无效')
     if task == 'daily.full' and inputs:
         raise ValueError('日常默认组合使用本机配置；特调请使用明确模块计划')
     if task == 'activity.stage' and inputs['layer'] not in ('normal', 'challenge'):

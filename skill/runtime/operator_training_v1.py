@@ -214,6 +214,17 @@ def _service_one(app,*,root=None,packet=None,observer=None):
                     store.remember_verified(theme='Operators',capability=f"{row['name']}:skill{row['skill']}",
                         revision='mastery-v1',progress=actual,total=3,terminal_verified=actual==3,
                         run_id=out.name,evidence=[proof],identity_evidence=identity_evidence)
+                    # MAA mastery is a separate readback from Box; bind only a
+                    # unique native charId, never propagate to same-name forms.
+                    try:
+                        from operator_account_progress_v1 import record_mastery
+                        chars=json.loads((Path(app.MAA_ROOT)/'resource/battle_data.json').read_text('utf-8-sig'))['chars']
+                        ids=[cid for cid,meta in chars.items() if meta.get('name')==row['name']]
+                        if len(ids)==1:
+                            record_mastery(store,char_id=ids[0],name=row['name'],skill=row['skill'],mastery=actual,
+                                           evidence=[proof],identity_evidence=identity_evidence)
+                    except (OSError,ValueError,KeyError,TypeError,AttributeError) as exc:
+                        result['operator_progress_error']=str(exc)
         if app._maa_task_queue_running() is False:
             if callable(getattr(app,'shot',None)):
                 frame=Path(app.shot('operator_training_queue_return'))

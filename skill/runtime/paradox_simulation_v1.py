@@ -10,7 +10,11 @@ from urllib.parse import urlencode
 
 
 def compact(text):
-    return re.sub(r'\s+','',str(text))
+    from scan_retry_v1 import display_key
+    # Compare typography across title lookup, pending checks and settlement
+    # checks. Keep punctuation and all letters/digits: do not merge near titles.
+    return re.sub(r'\s+','',display_key(text)).translate(
+        str.maketrans({'「':'"','」':'"','“':'"','”':'"','『':'"','』':'"','‐':'-','‑':'-'}))
 
 
 def catalogue(maa_root):
@@ -75,9 +79,21 @@ def sorted_roster(rows):
     sort=[(x,y) for s,x,y in rows if '悖论模拟' in s and 1470<x<1790 and y<180]
     if not header or not sort:return None
     drawer=any(s=='获取时间' and x>1480 and y<280 for s,x,y in rows)
-    cards=[(x,y) for s,x,y in rows if re.fullmatch(r'[○〇O口]?未通过',s)
+    cards=[(x,y) for s,x,y in rows if re.fullmatch(r'[○〇O0口]?未通过',s)
            and 35<x<(1470 if drawer else 1900) and (505<y<585 or 985<y<1055)]
     return dict(drawer=drawer,sort=sort[-1],cards=sorted(set(cards),key=lambda pt:(pt[1]>800,pt[0])))
+
+
+def paradox_roster(rows):
+    """Expanded two-row roster, including decorated pending/locked card labels."""
+    sort=sorted_roster(rows)
+    if not sort:return None
+    norm=[(compact(t),x,y) for t,x,y in rows]
+    labels=[(s,x,y) for s,x,y in norm if re.fullmatch(r'[○〇O0口]?(未通过|未解锁)',s)
+            and 35<x<1900 and (505<y<585 or 985<y<1055)]
+    if len(labels)<2:return None
+    if not any(s=='稀有度' and 1360<x<1530 and y<95 for s,x,y in norm):return None
+    return sort
 
 
 def detail_target(rows,maps):
@@ -91,7 +107,7 @@ def detail_target(rows,maps):
     return matches[0] if len(matches)==1 else None
 
 
-def discover_one(app, maps):
+def discover_one(app, maps, *, exclude=()):
     """Navigate from home or the roster, using the native sort and live card label."""
     from operator_home_labels_v1 import is_home
     evidence=[]
@@ -105,8 +121,8 @@ def discover_one(app, maps):
         l,t,r,b=box
         hits=[(x,y) for s,x,y in rows if compact(s) in labels and l<x<r and t<y<b]
         return hits[0] if len(hits)==1 else None
-    seen=set()
-    for _ in range(8):
+    seen=set();inspected_slots=set()
+    for _ in range(32):
         rows=read('roster')
         if is_home(rows):
             tag='home';point=one(rows,{'干员'},(1310,390,1700,640))
@@ -116,11 +132,25 @@ def discover_one(app, maps):
                 tag='close' if sort['cards'] else 'sort'
                 point=one(rows,{'X','×','x'},(1750,0,1920,105)) if sort['cards'] else sort['sort']
             elif sort and sort['cards']:
-                point=sort['cards'][0]
+                # Only coordinates from this freshly read roster are actionable.
+                # Inspections do not change the list; remember grid slots, not
+                # old pixel points, while excluding this one visible page.
+                def slot(p):return (round((p[0]-132)/240),int(p[1]>800))
+                available=[p for p in sort['cards'] if slot(p) not in inspected_slots]
+                if not available:return dict(target=None,evidence=evidence,reason='visible_pending_excluded')
+                point=available[0]
                 press(point);detail=read('operator');target=detail_target(detail,maps)
                 for _ in range(2):
                     if target or sorted_roster(detail) or app._maa_task_queue_running() is not False:break
                     app.wait(.8);detail=read('operator_settle');target=detail_target(detail,maps)
+                if target and target['stage'] in exclude:
+                    from paradox_batch_v1 import return_to_roster
+                    returned=return_to_roster(app,maps,expected=target,excluded=exclude,rows=detail)
+                    evidence.extend(returned['evidence'])
+                    if returned.get('status')!='roster':
+                        return dict(target=None,evidence=evidence,reason='excluded_return_unverified')
+                    inspected_slots.add(slot(point))
+                    continue  # Re-read the current card rows, never reuse sort['cards'].
                 return dict(target=target,point=point,
                             visible_pending=len(sort['cards']),evidence=evidence)
             elif sort:
@@ -135,25 +165,13 @@ def discover_one(app, maps):
     return dict(target=None,evidence=evidence,reason='live_roster_or_pending_card_unverified')
 
 
-def find_job(target,output,fetch):
-    """Search by the game's stage title, download and recheck exact mem id/actions."""
-    query=urlencode(dict(page=1,limit=30,desc='true',orderBy='hot',document=target['title']))
-    found=fetch('https://prts.maa.plus/copilot/query?'+query)
-    if found.get('status_code')!=200:raise ValueError('作业查询未成功')
-    choices=[]
-    for row in found['data']['data']:
-        try:
-            j=json.loads(row['content']);i=int(row['id'])
-            if row.get('available') is True and i>0 and j.get('stage_name')==target['stage']:
-                choices.append((row.get('uploader')=='自在道爷',float(row.get('rating_ratio') or 0),
-                                float(row.get('hot_score') or 0),i))
-        except (ValueError,TypeError,KeyError):continue
-    for _,__,___,i in sorted(choices,reverse=True)[:5]:
-        response=fetch(f'https://prts.maa.plus/copilot/get/{i}')
-        row=response.get('data') or {}
-        if response.get('status_code')!=200 or row.get('available') is not True or row.get('id')!=i:continue
-        try:j=json.loads(row['content']);skill=exact_job(j,target)
-        except (ValueError,TypeError,KeyError):continue
+def find_job(target,output,fetch,*,losses=()):
+    """Prefer never-lost exact-map jobs; only then reuse proved same-map jobs."""
+    counts={}
+    for loss in losses:
+        i=(loss.get('job') or {}).get('id')
+        if type(i) is int and i>0:counts[i]=counts.get(i,0)+1
+    def save(i,j,skill):
         out=Path(output);out.mkdir(parents=True,exist_ok=True)
         file=out/f"{target['stage']}-{i}.json"
         if file.exists():
@@ -161,17 +179,95 @@ def find_job(target,output,fetch):
         else:
             with file.open('x',encoding='utf-8') as f:json.dump(j,f,ensure_ascii=False,indent=2)
         return dict(id=i,stage=target['stage'],file=str(file),skill=skill)
+    # A listed job can fail download/skill/map validation and is not a choice.
+    def download(i):
+        response=fetch(f'https://prts.maa.plus/copilot/get/{i}')
+        row=response.get('data') or {}
+        if response.get('status_code')!=200 or row.get('available') is not True or row.get('id')!=i:return None
+        try:j=json.loads(row['content']);skill=exact_job(j,target)
+        except (ValueError,TypeError,KeyError):return None
+        return save(i,j,skill)
+    choices={};tried=set()
+    for page in range(1,6):
+        query=urlencode(dict(page=page,limit=30,desc='true',orderBy='hot',document=target['title']))
+        found=fetch('https://prts.maa.plus/copilot/query?'+query)
+        if found.get('status_code')!=200:raise ValueError('作业查询未成功')
+        data=found['data']
+        for row in data['data']:
+            try:
+                j=json.loads(row['content']);i=int(row['id'])
+                if row.get('available') is True and i>0 and j.get('stage_name')==target['stage']:
+                    priority=(-counts.get(i,0),row.get('uploader')=='自在道爷',float(row.get('rating_ratio') or 0),
+                              float(row.get('hot_score') or 0),i)
+                    choices[i]=max(priority,choices.get(i,priority))
+            except (ValueError,TypeError,KeyError):continue
+        for *_,i in sorted(choices.values(),reverse=True):
+            if i in counts or i in tried:continue
+            tried.add(i)
+            candidate=download(i)
+            if candidate:return candidate
+        more=data.get('has_next')
+        if more is None:
+            more=data['total']>page*30 if type(data.get('total')) is int else len(data['data'])>=30
+        if not more:break
+    else:
+        raise ValueError('同关作业还有未查页；未把查找上限当成没有其他作业')
+    for *_,i in sorted(choices.values(),reverse=True):
+        if i in counts:
+            candidate=download(i)
+            if candidate:return candidate
+    # Search may no longer list an earlier submitted job. Reuse only a proved
+    # loss's preserved file with the exact job-ID/name and validated contents.
+    for loss in sorted(losses,key=lambda r:counts.get((r.get('job') or {}).get('id'),999)):
+        old=loss.get('job') or {};i=old.get('id')
+        if i not in counts or old.get('stage')!=target['stage'] or not old.get('file'):continue
+        file=Path(old['file'])
+        if file.name!=f"{target['stage']}-{i}.json":continue
+        try:j=json.loads(file.read_text('utf-8-sig'));skill=exact_job(j,target)
+        except (OSError,ValueError,TypeError,KeyError):continue
+        return save(i,j,skill)
     return None
 
 
-def start_selected(app,target,filename,output):
+class BeforeSubmissionError(ValueError):
+    """Preparation did not call the native transport; selection is not a fight."""
+    status='before_submission'
+
+
+def skill_slots(items):
+    return [[(compact(t),x,y) for t,x,y in items if 395<x<585 and abs(y-row_y)<27
+             and re.search(r'[\u4e00-\u9fff]',t)] for row_y in (355,665,976)]
+
+
+def choose_job_skill(app,skill,labels):
+    choices=skill_slots(labels)
+    count=sum(bool(s) for s in choices)
+    if (count==0 or any(len(s)!=1 for s in choices[:count]) or any(choices[count:])
+            or skill>count):
+        raise BeforeSubmissionError('实际技能槽或作业目标技能未确认，before_submission')
+    _,x,y=choices[skill-1][0]
+    if not app._RUN_MUTEX_HANDLE or app._maa_task_queue_running() is not False:
+        raise BeforeSubmissionError('选择技能前控制权未确认，before_submission')
+    app.tap(round(x),round(y));app.wait(1.5)
+    after=app.shot('paradox_skill_ready');fresh=app.ocr(after)
+    ready=[(xx,yy) for t,xx,yy in fresh if compact(t)=='开始模拟' and 1440<xx<1635 and abs(yy-(y-52))<45]
+    if (len(ready)!=1 or [[s[0] for s in slot] for slot in skill_slots(fresh)]!=[[s[0] for s in slot] for slot in choices]
+            or app._maa_task_queue_running() is not False):
+        raise BeforeSubmissionError('目标技能行开始模拟未确认，before_submission')
+    return after
+
+
+def _prepare_selected(app,target,filename):
     """Bind the title on the detail page and the skill on the following page, in one owner."""
-    from maa_utility_custom_v1 import _submit
     if not app._RUN_MUTEX_HANDLE or app._maa_task_queue_running() is not False:raise ValueError('设备不归本控制器')
     official=catalogue(app._maa_install_root()).get(target['stage'])
     if not official or official!=target:raise ValueError('干员与地图未绑定')
     file=Path(filename).resolve(strict=True)
     skill=exact_job(json.loads(file.read_text('utf-8-sig')),target)
+    chars=json.loads((Path(app._maa_install_root())/'resource/battle_data.json').read_text('utf-8-sig'))['chars']
+    rows_for_operator=[r for r in chars.values() if r.get('name')==target['operator']]
+    if len(rows_for_operator)==1 and rows_for_operator[0].get('rarity') in (1,2):
+        raise BeforeSubmissionError('低星无技能原生入口尚未核实，before_submission；未点击详情开始')
     frame=app.shot('paradox_before_native_start')
     rows=app.ocr(frame)
     buttons=[(x,y) for t,x,y in rows if compact(t)=='开始模拟' and x>1640 and y>900]
@@ -185,59 +281,99 @@ def start_selected(app,target,filename,output):
     press(buttons[0])
     menu=app.shot('paradox_choose_job_skill')
     labels=app.ocr(menu)
-    # The game's skill picker displays no stage title. Read all three skill
-    # slots, then verify the blue Start button is on the job-selected row.
-    def slots(items):
-        return [[(compact(t),x,y) for t,x,y in items if 395<x<585 and abs(y-row_y)<27
-                 and re.search(r'[\u4e00-\u9fff]',t)] for row_y in (355,665,976)]
-    choices=slots(labels)
-    if not all(len(s)==1 for s in choices):raise ValueError('技能面板未确认，未启动 MAACore')
-    label,x,y=choices[skill-1][0]
-    press((round(x),round(y)))
-    after=app.shot('paradox_skill_ready')
-    fresh=app.ocr(after)
-    ready=[(xx,yy) for t,xx,yy in fresh if compact(t)=='开始模拟' and 1440<xx<1635 and abs(yy-(y-52))<45]
-    if len(ready)!=1 or [[s[0] for s in slot] for slot in slots(fresh)]!=[[s[0] for s in slot] for slot in choices] or app._maa_task_queue_running() is not False:
-        raise ValueError('目标技能行的开始模拟未确认；不提交作业')
-    before=getattr(app,'_paradox_before_submit',None)
-    if before is not None:before(target,file,after)
-    return _submit(app,'ParadoxCopilot',{'filename':str(file)},'paradox',output,timeout=540)
+    after=choose_job_skill(app,skill,labels)
+    return file,after
+
+
+def _submit_prepared(app,target,file,after,output,timeout,remaining):
+    from maa_utility_custom_v1 import _submit
+    try:
+        if remaining is not None:timeout=min(timeout,remaining())
+        before=getattr(app,'_paradox_before_submit',None)
+        if before is not None:before(target,file,after)
+        armed=getattr(app,'_paradox_submit_armed',None)
+        if armed is not None:armed(target,file,after)
+    except Exception as exc:raise BeforeSubmissionError(str(exc)) from exc
+    return _submit(app,'ParadoxCopilot',{'filename':str(file)},'paradox',output,timeout=min(540,timeout))
+
+
+def start_selected(app,target,filename,output,*,timeout=540,remaining=None):
+    try:file,after=_prepare_selected(app,target,filename)
+    except BeforeSubmissionError:raise
+    except Exception as exc:raise BeforeSubmissionError(str(exc)) from exc
+    return _submit_prepared(app,target,file,after,output,timeout,remaining)
+
+
+def resume_selected(app,target,filename,output,*,detail_evidence,expected_owner,timeout=540,remaining=None):
+    """Resume only a proved current-owner skill page; no home/detail replay."""
+    try:
+        if (not expected_owner or app._RUN_MUTEX_HANDLE!=expected_owner
+                or app._maa_task_queue_running() is not False):raise ValueError('原owner未确认')
+        if catalogue(app._maa_install_root()).get(target['stage'])!=target:raise ValueError('原目标未绑定')
+        file=Path(filename).resolve(strict=True);skill=exact_job(json.loads(file.read_text('utf-8-sig')),target)
+        proof=Path(detail_evidence).resolve(strict=True);rows=app.ocr(str(proof))
+        if (detail_target(rows,{target['stage']:target})!=target
+                or not any(compact(t)==compact(target['title']) and x>1300 and 160<y<260 for t,x,y in rows)
+                or any('已完成模拟作战' in compact(t) for t,_,_ in rows)):
+            raise ValueError('原未通详情证据未绑定本人本图')
+        current=app.shot('paradox_resume_current_skill');after=choose_job_skill(app,skill,app.ocr(current))
+        if app._RUN_MUTEX_HANDLE!=expected_owner:raise ValueError('owner已换手')
+    except BeforeSubmissionError:raise
+    except Exception as exc:raise BeforeSubmissionError(str(exc)) from exc
+    return _submit_prepared(app,target,file,after,output,timeout,remaining)
 
 
 def one_module(session,inputs,context,previous,operation):
-    from ark_modules.core import Result
-    from uuid import uuid4
-    app=session.app
-    if inputs: return Result('blocked','单关测试自动选未通过者，不接受点名或额外战斗参数')
-    maps=catalogue(app._maa_install_root())
-    passed=[r.data['target'] for r in previous.values() if r.status=='succeeded' and isinstance(r.data.get('target'),dict)
-            and (r.data.get('native') or {}).get('kind')=='paradox']
-    if passed:
-        if not app._RUN_MUTEX_HANDLE or app._maa_task_queue_running() is not False:
-            return Result('blocked','上一关后尚未取得独占空闲现场')
-        last=app.ocr(app.shot('paradox_previous_settled'))
-        if ('已完成模拟作战' in {compact(s) for s,_,_ in last}
-                and detail_target(last,maps)==passed[-1]):
-            app.back();app.wait(1.6)
-    choice=discover_one(app,maps)
-    data=dict(choice);proof=list(choice['evidence']);target=choice.get('target')
-    if not target:return Result('partial','未形成未通过卡片与干员/关卡的对应证据',tuple(proof),data)
-    if any(v.get('operator')==target['operator'] or v.get('stage')==target['stage'] for v in passed):
-        return Result('partial','候选与本次已验关卡重复；未开战，不计新样本',tuple(proof),data)
-    out=Path(session.output)/('paradox_'+uuid4().hex)
-    job=find_job(target,out/'jobs',app._fetch_prts_json);data['job']=job
-    if not job:return Result('partial','未找到该悖论地图的可执行作业',tuple(proof),data)
-    native=start_selected(app,target,job['file'],out/'native');data['native']=native
-    proof.append(native['callbacks'])
-    frame=app.shot('paradox_settlement');proof.append(str(frame))
-    settled=clear_verified(native,target,app.ocr(frame))
-    return Result('succeeded' if settled else 'partial',
-                  target['operator']+' · '+target['title']+(' 已核实结算' if settled else ' 尚未确认游戏结算'),
-                  tuple(proof),data)
+    # Preserve this installation binding, but never maintain a second combat
+    # or budget implementation for the default one-clear route.
+    from paradox_batch_v1 import batch_module
+    return batch_module(session,inputs or {'scope':'one'},context,previous,operation)
+
+
+def native_outcome(native):
+    """TaskChainCompleted is transport completion, not a victory/no-start fact.
+
+    A positive loss requires the same finished native task's battle actions,
+    high-confidence OCR failure acknowledgement, then its end-of-action marker.
+    Missing callbacks or a pending detail page alone never means no battle.
+    """
+    unknown=dict(status='native_effect_unknown',battle_started=None)
+    if (native.get('kind')!='paradox' or native.get('status')!='native_completed_effect_pending' or native.get('timed_out')
+            or type(native.get('taskid')) is not int or native['taskid']<=0 or not native.get('callbacks')):return unknown
+    try:events=json.loads(Path(native['callbacks']).read_text('utf-8-sig'))
+    except (OSError,ValueError,TypeError):return unknown
+    if not isinstance(events,list):return unknown
+    taskid=native['taskid'];chain=[]
+    for row in events:
+        if not isinstance(row,dict):continue
+        detail=row.get('details') or {}
+        if isinstance(detail,dict) and detail.get('taskchain')=='ParadoxCopilot' and detail.get('taskid')==taskid:
+            chain.append(row)
+    if (not any(r.get('msg')==10002 for r in chain)
+            or not any(r.get('msg')==3 and taskid in (r['details'].get('finished_tasks') or []) for r in chain)):
+        return unknown
+    start=action=failed=end=None
+    for i,row in enumerate(chain):
+        env=row['details'];detail=env.get('details') or {}
+        if not isinstance(detail,dict):continue
+        task=str(detail.get('task',''))
+        if row.get('msg')==20002 and task=='BattleStartSimulation':start=i
+        if (env.get('subtask')=='BattleProcessTask' and env.get('what')=='CopilotAction'
+                and detail.get('action') in ('Deploy','UseSkill')):action=i
+        result=detail.get('result') or {}
+        if (isinstance(result,dict) and row.get('msg')==20002 and task.endswith('FightMissionFailed-Bypass')
+                and compact(result.get('text'))=='任务失败'
+                and type(result.get('score')) in (int,float) and result['score']>=.9):failed=i
+        if row.get('msg')==20002 and task.endswith('EndOfAction-Bypass'):end=i
+    if None not in (start,action,failed,end) and start<action<failed<end:
+        return dict(status='native_failed',battle_started=True,loss_verified=True,
+                    evidence=native['callbacks'],taskid=taskid,
+                    proof='start_then_copilot_action_then_high_score_failure_then_end')
+    return unknown
 
 
 def clear_verified(native,target,rows):
-    if native.get('status')!='native_completed_effect_pending' or native.get('timed_out'):return False
+    if native.get('kind')!='paradox' or native.get('status')!='native_completed_effect_pending' or native.get('timed_out'):return False
     words={compact(t) for t,_,_ in rows}
     if words & {'行动失败','代理失败','模拟失败','MISSIONFAILED'}:return False
     return (detail_target(rows,{target['stage']:target})==target and

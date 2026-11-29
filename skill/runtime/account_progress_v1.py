@@ -98,7 +98,7 @@ class AccountProgress:
         data['facts'][key] = dict(theme=theme, capability=capability, revision=revision,
             status='verified_complete' if terminal_verified else 'verified_partial',
             progress=progress, total=total,
-            observed_at=now(), source_run_id=run_id, evidence=proof)
+            observed_at=now(), source_run_id=run_id, evidence=proof, identity_evidence=identity_proof)
         self.write(data)
         return data['facts'][key]
 
@@ -120,7 +120,8 @@ class AccountProgress:
                 return base
             if (row['status'] == 'verified_complete') != (row['progress'] == row['total']):
                 return base
-            proofs = (data.get('identity_evidence') or []) + (row.get('evidence') or [])
+            identity_proofs = row.get('identity_evidence') or data.get('identity_evidence') or []
+            proofs = identity_proofs + (row.get('evidence') or [])
             if len(proofs) < 2:
                 return dict(base, reason='completion_evidence_missing')
             for proof in proofs:
