@@ -147,6 +147,10 @@ def run_task(args, *, internal=False):
         goal = dict(id=args.task, requested=goal_inputs)
     row = BY_ID[task]
     if row.route == 'offline':
+        if task=='vouchers.gui.plan':
+            from voucher_exchange_plan_v1 import gui_plan
+            emit(gui_plan(inputs['feature']))
+            return 0
         if task in ('module.list','module.add'):
             from player_module_v1 import offline
             import os
@@ -209,19 +213,6 @@ def run_task(args, *, internal=False):
     with setup.environment(data):
         checked.update(setup.preflight(data, target))
         if row.route == 'tool':
-            if task == 'spa.trial':
-                if not out.name.startswith('spa-trial-'):
-                    raise ValueError('卫戍目录名须以spa-trial-开头')
-                tool = str(ROOT / row.implementation)
-                # Resource sync/preflight is preparation, not a native battle.
-                subprocess.run([data['python'], tool, '--output', str(out), '--prepare'], cwd=ROOT, check=True)
-                launched = subprocess.call([data['python'], tool, '--output', str(out)], cwd=ROOT)
-                if launched:
-                    return launched
-                # Human goal means start the cycle, not merely open a worker
-                # waiting for the caller to discover a second service command.
-                await_tool_frame(out)
-                return subprocess.call([data['python'], tool, '--output', str(out), '--action', 'service'], cwd=ROOT)
             path = long_packet(data, inputs, out)
             return subprocess.call([data['python'], str(ROOT / row.implementation), '--handoff', str(path)], cwd=ROOT)
         if row.route == 'daily':

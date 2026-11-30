@@ -29,15 +29,15 @@ GOALS = (
          'mode为experience/rewards/growth；银凇持续刷经验需core_char、squad、roles、deadline'),
     Goal('reclamation', '生息演算刷分或领取已有繁荣奖励',
          {'mode': 'rewards'}, '刷分mode=score并指定cycles；未覆盖兑换选择交AI'),
-    Goal('stronghold-badges','卫戍协议刷策略角标（待测试）',{},'默认金色；一胜、最多一次尝试，非刷分'),
-    Goal('stronghold', '新版卫戍协议刷取一轮积分并核验结果', {}, '沿原单轮宿主；不冒称已能自动清店'),
+    Goal('stronghold-badges','卫戍协议刷策略角标（使用 MAA 桌面版）',{},'小工具 → 牛杂 → 卫戍协议 → 刷角标；接收端自动执行尚未放行'),
+    Goal('stronghold', '卫戍协议刷积分（使用 MAA 桌面版）', {}, '小工具 → 牛杂 → 卫戍协议 → 刷分；不自动清店'),
     Goal('paradox', '打一个未通过的悖论模拟，或盘点本账号并连续清理', {}, '默认一次；--all 清已开放未通，--all --limit 3 核实三名。只看真实账号状态，不自动练级。'),
     Goal('training', '按指定干员和顺序完成技能专精培养', {},
          '使用本机培养计划；忙碌训练室保留，真实等级完成才推进，Beta'),
     Goal('module', '处理指定干员模组任务、解锁和目标等级',
          {}, '无参数看计划；--action inspect 盘点本人持有和模组条件；--operator 点名按 --level 1/2/3 验收。--all 批量排除已开者；--preset zizai 可按挂机流优先；--prepare 才补精英等级，--missions 才执行已适配任务。'),
     Goal('vouchers', '凭证商店观察、整套黄票规划或具名红票兑换',
-         {'action': 'inspect'}, 'action 为 inspect/plan-yellow/chip-catalyst/material-routes；核价方案不等于已购买'),
+         {'action': 'inspect'}, 'action 为 inspect/plan-yellow/chip-catalyst/material-routes/gui-plan；gui-plan 只列官方工具、货币和条件，不购买'),
     Goal('mainline', '推进用户指定的主线目标关卡',
          {'stage': '', 'layer': 'normal', 'max_attempts': 5},
          '当前公开核验适配第1至9章点名普通单关；范围由AI逐关调用，不自动重扫旧主线。高章难度切换尚未接入，不用默认层次替代'),
@@ -52,6 +52,8 @@ def describe(goal=None):
         (' --inputs <目标参数JSON>' if g.template else ''),
         internal_steps='脚本自行安排；截图/OCR/准备/返回/提交/核验不是用户任务') for g in rows]
     for row in output:
+        if row['id'] == 'stronghold-badges':
+            row.update(command=None, callable=False, backend='maa_gui', next='MAA.exe → 小工具 → 牛杂 → 卫戍协议 → 刷角标（完整通关）')
         if row['id'] == 'daily':
             row.update(custom_command='python ark.py run daily --inputs <日常模块JSON>',
                 selectable_modules=[k for k in DAILY_MODULES if k!='module-queue'],
@@ -59,6 +61,7 @@ def describe(goal=None):
                 module_parameters='每项可为task字符串或{task,inputs,enabled}；只执行启用项并保留数组顺序。默认MAA参数沿本机配置，不默默忽略未支持的临时参数。',
                 finish='自定义组合复用原模块会话；AI完成所选目标后调用finish，内部补收新增待办再退出')
         if row['id'] == 'stronghold':
+            row.update(command=None, callable=False, backend='maa_gui', next='MAA.exe → 小工具 → 牛杂 → 卫戍协议 → 刷分')
             row['unsupported_options'] = '当前宿主未接入自定义干员/难度；带此类参数会明确拒绝，不执行默认策略替代'
         if row['id']=='module':
             row['examples']={'只查账号，不消费':'python ark.py run module --action inspect',
@@ -134,6 +137,9 @@ def compile_goal(goal, inputs):
         return route(value)
     if goal == 'vouchers':
         action = value.pop('action', 'inspect')
+        if action=='gui-plan':
+            if set(value)-{'feature'}:raise ValueError('gui-plan 只接受 feature，不执行购买或培养')
+            return 'vouchers.gui.plan',{'feature':value.get('feature','all')}
         task = {'inspect': 'vouchers.inspect', 'plan-yellow': 'vouchers.yellow.plan','material-routes':'vouchers.material.plan',
                 'chip-catalyst': 'goal.red_catalyst'}.get(action)
         if not task:

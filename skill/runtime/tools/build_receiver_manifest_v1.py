@@ -14,7 +14,9 @@ ADDITIONS = ('startup_transition_v1.py','battle_incident_v1.py','tools/battle_re
     'daily_execution_vector_v1.py','module_mission_supply_v1.py','module_mission_energy_v1.py','tests/test_receiver_execution_evidence_v127.py',
     'receiver_sss_formation_v1.py', 'config/receiver_profile.example.json',
     'tests/test_receiver_entry_v1.py', 'tests/probe_receiver_assembly_v1.py',
-    'tests/test_direct_v6_ocr_v1.py',
+    'tests/test_direct_v6_ocr_v1.py','tests/test_receiver_maa_release_gates.py',
+    'daily_event_toolbox_v1.py','event_toolbox_gui_v1.py','event_shop_settlement_v1.py','tools/maa_gui_control_v1.py',
+    'tools/review_event_toolbox_effect_v1.py','tools/reconcile_event_gui_receipt_v1.py','config/event_toolbox_profiles.json',
     'tools/build_receiver_manifest_v1.py')
 
 

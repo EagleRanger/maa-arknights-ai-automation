@@ -1,0 +1,228 @@
+"""Start a known event extra from the actual toolbox, after game-page verification."""
+from pathlib import Path
+import re
+import time
+
+from ark_host.cooperation_v1 import atomic_json, read_message
+from daily_event_toolbox_v1 import key
+
+
+def observe(app,out,tag):
+    from operator_optional_inspection_v1 import frame
+    row=frame(app,out,tag)
+    return row,[(key(text),x,y) for text,x,y in row.get('items',[])]
+
+
+def label_hits(rows,label):
+    """Decorative punctuation/line wrapping are not a different navigation label."""
+    decor=':：·•.。⋅｜|【】[]《》「」!！'
+    wanted=key(label).strip(decor)
+    if not wanted:return []
+    clean=[(key(t).strip(decor),x,y) for t,x,y in rows]
+    hits={(x,y) for t,x,y in clean if t==wanted}
+    if not hits:
+        for a,x,y in clean:
+            if len(a)<2 or not wanted.startswith(a) or a==wanted:continue
+            for b,u,v in clean:
+                if a+b==wanted and abs(x-u)<=75 and 0<v-y<=60:hits.add(((x+u)//2,(y+v)//2))
+    return sorted(hits)
+
+
+def page_ready(task,rows):
+    labels=[r[0] for r in rows]
+    if task['kind']=='side':
+        page=task.get('game_page') or {}
+        ready=key(page.get('ready_label'))
+        return bool(ready and page.get('ready_quadrant')=='bottom_right' and
+                    any(t==ready and x>=960 and y>=540 for t,x,y in rows))
+    shop=task.get('identity') or {}
+    if task['kind']!='event_store' or not shop.get('currency') or not label_hits(rows,shop['name']):return False
+    finite=any((re.fullmatch(r'(?:剩余|库存|限购)[:：]?\d+(?:件|份)?',t) or
+                any(s in t for s in ('售罄','已售完'))) and y>=325 for t,_,y in rows)
+    if not finite:return False  # “剩余6天”/“剩余∞”不证明有有限库存
+    if any(key(shop['currency']) in t for t in labels):return True
+    # OS shop prints the currency as a pictogram, not its full depot name.
+    # The official event defines exactly one currency for this specific store.
+    # Require the event header + separate tab, exact announced closing minute,
+    # numeric balance in its own corner and real stock rows. No generic guess.
+    if not re.fullmatch(r'https://ak\.hypergryph\.com/news/\d+(?:\.html)?',shop.get('single_currency_source','')):return False
+    from datetime import datetime,timedelta
+    try:end=datetime.fromisoformat(shop['closes'])
+    except (KeyError,ValueError):return False
+    if end.tzinfo is None:return False
+    minute=(end-timedelta(seconds=1)).strftime('%Y/%m/%d%H:%M')
+    titles=label_hits(rows,shop['name'])
+    balance=[t for t,x,y in rows if x>=1600 and 0<=y<=145 and re.fullmatch(r'\d{1,8}',t)]
+    banner=any(x>=900 and y<=170 for x,y in titles) and any(x<900 and 175<=y<=325 for x,y in titles)
+    expiry=any('关闭时间' in t and minute in t and x>=900 and y<=325 for t,x,y in rows)
+    return bool(banner and expiry and len(balance)==1)
+
+
+def navigate(app,out,event,task):
+    # No guessed coordinates, gameplay input, global back loop, or currency substitution.
+    label=(task.get('identity') or {}).get('name') if task['kind']=='event_store' else (task.get('game_page') or {}).get('entry_label')
+    if not label:return None
+    row,words=observe(app,out,'initial')
+    if page_ready(task,words):return row
+    # If already inside a store but currency/stock was unreadable, do not tap a
+    # static heading, go back home or submit a purchase. The owner can inspect it.
+    if task['kind']=='event_store' and label_hits(words,label) and any(re.search('库存|限购|售罄|已售完',t) for t,_,_ in words):return None
+    route=(label,) if label_hits(words,label) else (event,label)
+    for dest in route:
+        hits=label_hits(words,dest)
+        if len(hits)!=1:
+            if dest==event and label_hits(words,label):continue
+            if len(hits)>1:return None
+            if dest==event and any(label_hits(words,t) for t in ('喀兰贸易技术研发部','神谕谜题','圣巡之旅','变革之路')):
+                return None  # known event hub, not a failed return-home operation
+            if dest!=event or app.goto_main_menu() is not True:return None
+            row,words=observe(app,out,'at_home')
+            hits=label_hits(words,dest)
+            if len(hits)!=1:return None
+        app.tap(*hits[0])
+        for attempt in range(3):
+            app.wait(1);row,words=observe(app,out,'nav_'+str(len(dest))+'_'+str(attempt))
+            if page_ready(task,words):return row
+            if dest==event and label_hits(words,label):break
+    return None
+
+
+def click_start(app,item,before_click):
+    import uiautomation as ua
+    from tools.maa_gui_control_v1 import named,select,invoke
+    def window():
+        win=app._find_real_maa_window(ua)
+        if not win:raise ValueError('MAA.exe 窗口未核实')
+        return win
+    if app._maa_task_queue_running() is not False:raise ValueError('队列非空或未知')
+    if not app._maa_process_ids():app._launch_maa_for_background_control()
+    win=None
+    for _ in range(12):
+        win=app._find_real_maa_window(ua)
+        if win:break
+        time.sleep(.5)
+    if not win:raise ValueError('MAA.exe 窗口未就绪')
+    pid=win.ProcessId
+    def one(name,kind):
+        w=window()
+        if w.ProcessId!=pid:raise ValueError('MAA 窗口已更换')
+        candidates=[n for n in named(w,name,kind,10) if n.IsEnabled]
+        if len(candidates)!=1:raise ValueError('窗口控件未唯一确认：'+name)
+        return candidates[0]
+    for tab in ('MaaWpfGui.ViewModels.UI.ToolboxViewModel','牛杂'):
+        select(one(tab,'TabItemControl'));time.sleep(.35)
+    node=one(item,'TextControl')
+    for _ in range(8):
+        if node.ControlTypeName in ('ListItemControl','DataItemControl'):break
+        node=node.GetParentControl()
+    else:raise ValueError('未找到玩法选项')
+    select(node);time.sleep(.35)
+    if not node.GetSelectionItemPattern().IsSelected:raise ValueError('玩法未选中')
+    btn=one('Link Start!','ButtonControl')
+    if app._maa_task_queue_running() is not False:raise ValueError('队列状态已变化')
+    before_click(pid)
+    invoke(btn)
+    return pid
+
+
+def repair_progress(logical,msg):
+    """Count failed completed passes in THIS area, not GUI lifetime exec_times or repeated taps."""
+    if msg.get('taskchain')!='Custom' or 'MiniGame@OS@Begin' not in (msg.get('first') or []):return
+    name=(msg.get('details') or {}).get('task')
+    logical.setdefault('area',1);logical.setdefault('nonqualifying_passes',0)
+    if name=='NextStage':
+        logical.update(area=logical['area']+1,nonqualifying_passes=0,turned=False,settled=False,granted=False)
+    elif name=='EndTurn':logical['turned']=True
+    elif name=='ClickToContinue' and logical.get('turned'):logical['settled']=True
+    elif name in ('Obtain','CheckAchieved'):logical['granted']=True
+    elif name=='StartRebuild':
+        if logical.get('settled') and not logical.get('granted'):logical['nonqualifying_passes']+=1
+        logical.update(turned=False,settled=False,granted=False)
+
+
+def consume_log(state,line,pid,node):
+    import json
+    if f'[Px{pid}]' not in line:return
+    if 'Assistant::append_task ' in line:
+        if 'append_task Custom' in line and node in line:state['appended']=True
+        return
+    if 'append_callback | ' not in line or not state.get('appended'):return
+    kind,_,raw=line.split('append_callback | ',1)[1].partition(' ')
+    try:msg=json.loads(raw)
+    except ValueError:return
+    if msg.get('taskchain')!='Custom' or type(msg.get('taskid')) is not int:return
+    if kind=='TaskChainStart' and 'taskid' not in state:state['taskid']=msg['taskid']
+    elif msg['taskid']==state.get('taskid') and kind in ('TaskChainError','TaskChainCompleted','TaskChainStopped'):
+        state.setdefault('native_return',{'TaskChainCompleted':'completed','TaskChainError':'error','TaskChainStopped':'stopped'}[kind])
+    elif msg['taskid']==state.get('taskid') and kind=='SubTaskCompleted' and node in (msg.get('first') or []):
+        task=(msg.get('details') or {}).get('task')
+        if node=='MiniGame@OS@Begin':repair_progress(state.setdefault('rebuild',{}),msg)
+        if task in ('Obtain','CheckAchieved','NextStage','EndTurn','Purchase','PurchasedConfirm','Swipe'):
+            state['progress_events']=state.get('progress_events',0)+1
+            counts=state.setdefault('node_counts',{})
+            counts[task]=counts.get(task,0)+1
+
+
+def attempt(app,folder,event,task):
+    """At most one GUI submit per run/step, including crashes and ambiguous returns."""
+    folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
+    journal=folder/'action.json'
+    prior=read_message(journal)
+    if journal.exists():return prior or dict(status='needs_review',detail='保留未知提交，不重试')
+    if task['kind']=='event_store':
+        from event_shop_settlement_v1 import store_lock
+        lock,_=store_lock(folder)
+        if lock.exists():return dict(status='prior_payment_needs_readback',submitted=False,original=read_message(lock))
+    if task['status']!='requires_live_validation' or (task['kind']=='side' and not task.get('game_page')):
+        return dict(status='needs_review',detail='本期新入口/条件需先核实')
+    if app._maa_task_queue_running() is not False:return dict(status='queue_not_idle')
+    before=navigate(app,folder,event,task)
+    if not before:return dict(status='needs_review',detail='指定游戏起始页/货币未核实；未提交')
+    if task['kind']=='event_store':
+        corners=[str(w).strip() for w,x,y in before.get('items',[]) if x>1600 and y<145 and str(w).strip().isdigit()]
+        if corners==['0']:return dict(status='no_event_currency',submitted=False,before=before['screenshot'],whole_store_empty=False)
+    data=dict(status='prepared',item=task['gui_item'],node=task['id'],before=before['screenshot'],submitted=False)
+    def reserve(pid):
+        # Atomic with respect to a second caller; reserve BEFORE the external click.
+        if task['kind']=='event_store':
+            from event_shop_settlement_v1 import reserve as reserve_payment
+            reserve_payment(folder)
+        with journal.open('x',encoding='utf-8') as f:
+            import json
+            data.update(status='submission_unknown',gui_pid=pid,submitted=None)
+            json.dump(data,f,ensure_ascii=False)
+    log=Path(app._maa_install_root())/'debug/asst.log'
+    offset=log.stat().st_size if log.exists() else 0
+    try:pid=click_start(app,task['gui_item'],reserve)
+    except Exception as exc:
+        return dict(read_message(journal) or data,detail=str(exc))
+    data.update(status='gui_submitted_effect_pending',submitted=True);atomic_json(journal,data)
+    # Only this PID's new, named native chain may be attributed to this step.
+    state={};begun=last_progress=time.monotonic()
+    # A full rebuild has ten zones; a healthy batch may legitimately exceed 15 min.
+    # Losing observation never means victory or permission to submit another queue.
+    while time.monotonic()-begun<7200 and time.monotonic()-last_progress<900:
+        if not state.get('taskid') and time.monotonic()-begun>25:break
+        time.sleep(1)
+        if not log.is_file() or log.stat().st_size<offset:break
+        with log.open('rb') as handle:
+            handle.seek(offset);chunk=handle.read(1048576)
+            split=chunk.rfind(b'\n')
+            if split<0:continue
+            offset+=split+1
+        previous=state.get('progress_events',0)
+        for line in chunk[:split+1].decode('utf-8','replace').splitlines():
+            consume_log(state,line,pid,task['id'])
+        if state.get('progress_events',0)>previous:last_progress=time.monotonic()
+        zone=state.get('rebuild') or {}
+        if zone.get('nonqualifying_passes',0)>=8 and data.get('last_flagged_area')!=zone.get('area'):
+            data.update(last_flagged_area=zone['area'],recovery=dict(status='needs_visual_review',**zone))
+            atomic_json(journal,data)
+            print('ARK_EVENT_TOOLBOX_REVIEW '+str(journal),flush=True)  # Do not restart MAA or replay earlier zones.
+        if state.get('native_return'):break
+    data.update(state,native_started=bool(state.get('taskid')))
+    # Never manufacture a cleared stage, empty finite stock or material gain.
+    if app._maa_task_queue_running() is False:
+        after,_=observe(app,folder,'after');data['after']=after['screenshot']
+    atomic_json(journal,data)
+    return data

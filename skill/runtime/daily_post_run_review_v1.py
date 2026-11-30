@@ -27,6 +27,16 @@ def findings(report, manifest):
     """Return observations, not an invented root cause or battle-win policy."""
     summary = report.get('run_summary') or {}
     rows = []
+    observed=summary.get('maa_observed_identity_change') or {}
+    if observed.get('from') and observed.get('to') and observed['from']!=observed['to']:
+        rows.append(dict(kind='maa_change_restrictions_review',scope='project_maintenance',blocks_daily=False,
+            evidence=deepcopy(observed),detail='实物版本或资源变更：核对官方公告、同版手册与 GUI 限制，更新既有能力索引，实测受影响流程。'))
+    for key in ('maa_update','maa_resource_update'):
+        update=summary.get(key) or {}
+        if not rows and isinstance(update,dict) and update.get('status') in ('recovered','updated','applied') and update.get('to') and update.get('from') != update['to']:
+            rows.append(dict(kind='maa_change_restrictions_review',scope='project_maintenance',blocks_daily=False,
+                evidence={k:update.get(k) for k in ('from','to','source')},
+                detail='核对该版公告、同版手册限制和索引差异；只复测受影响入口，真实效果未核不放行'))
     if (manifest.get('business_complete') is not True
             or report.get('workflow_completed') is not True):
         rows.append(dict(kind='unfinished_workflow', detail='流程有未完成项，先区分业务、程序和记录问题',

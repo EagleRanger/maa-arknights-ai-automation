@@ -167,22 +167,14 @@ class PublicEntryTests(unittest.TestCase):
             save(path, own)
             self.assertEqual(setup.base_plan({'base_plan': 'own.json'}, root), path)
 
-    def test_stronghold_goal_dispatches_cycle_not_just_empty_worker(self):
-        from contextlib import nullcontext
-        with TemporaryDirectory() as directory, patch.object(ark, 'ROOT', Path(directory)):
-            data = dict(account_key='own', game_package='own.game', python=sys.executable)
-            args = SimpleNamespace(task='stronghold', inputs=None, profile=None, output=None, deadline=None)
-            with patch.object(setup, 'configured', return_value=(data, {}, {'manifest_sha256': 'own'})), \
-                 patch.object(setup, 'environment', return_value=nullcontext()), patch.object(setup, 'preflight', return_value={}), \
-                 patch.object(ark.subprocess, 'run') as prepare, \
-                 patch.object(ark.subprocess, 'call', return_value=0) as invoke, \
-                 patch.object(ark, 'await_tool_frame') as ready, patch('builtins.print'):
-                self.assertEqual(ark.run_task(args), 0)
-                self.assertIn('--prepare', prepare.call_args.args[0])
-                self.assertEqual(len(invoke.call_args_list), 2)
-                self.assertNotIn('--action', invoke.call_args_list[0].args[0])
-                self.assertEqual(invoke.call_args_list[1].args[0][-2:], ['--action', 'service'])
-                ready.assert_called_once()
+    def test_standalone_stronghold_uses_gui_not_a_hidden_worker(self):
+        for goal in ('stronghold', 'stronghold-badges'):
+            args = SimpleNamespace(task=goal, inputs=None, profile=None, output=None, deadline=None)
+            with patch.object(setup, 'configured') as configure, patch.object(ark.subprocess, 'call') as spawn:
+                with self.assertRaisesRegex(ValueError, 'MAA.exe'):
+                    ark.run_task(args)
+                configure.assert_not_called()
+                spawn.assert_not_called()
 
     def test_standalone_goal_waits_for_actual_frame_not_only_launcher_pid(self):
         with TemporaryDirectory() as directory:

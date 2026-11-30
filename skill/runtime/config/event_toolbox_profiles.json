@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "seasons": {
+    "雪山降临1101|2026-11-22T04:00:00+08:00": {
+      "source": "https://ak.hypergryph.com/news/2808",
+      "activities": {
+        "MiniGame@OS@Begin": {
+          "entry_label": "喀兰贸易技术研发部",
+          "ready_label": "开始重建",
+          "ready_quadrant": "bottom_right",
+          "effect": "repair_progress",
+          "game_data": "act46sre/monopolyStageDataMap @ 7e560050b03c34661db1d322d008733072352b2a",
+          "required_scores": {"地基重建":4,"物资支援":10,"额外收获":10,"灵活配给":10,"熟能生巧":10,"雪地奇珍":10,"细致修缮":10,"联合作业":12,"竣工检查":12,"重建家园":12}
+        }
+      },
+      "shop": {
+        "name": "观测站后勤处",
+        "currency": "雪地用多功能探测器",
+        "single_currency_source": "https://ak.hypergryph.com/news/2808",
+        "closes": "2026-12-06T04:00:00+08:00"
+      }
+    }
+  }
+}

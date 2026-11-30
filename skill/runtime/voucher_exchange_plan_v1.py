@@ -16,6 +16,23 @@ OBSERVATION=Path('runtime_state/voucher_exchange_observation.json')
 MATERIAL_SHOPS={'green':('4005','资质凭证','资质凭证区'),'param':('EPGS_COIN','寻访参数模型','寻访参数模型交换所'),
                 'red':('4006','采购凭证','采购凭证区'),'yellow':('4004','高级凭证','高级凭证区')}
 
+# Planning only: observing a UI row never authorizes paying with another currency.
+GUI_TOOLS={
+    'event':('活动商店','当期活动代币','先领已达成任务；核活动、余额、有限库存、价格与黑名单，到账再记兑换'),
+    'green':('绿票商店','资质凭证','按本账号阶段和清单；不继承发布者的一阶段全买偏好'),
+    'yellow':('黄票商店','高级凭证','按本账号保留额；整套寻访券须够剩余全套，干员仅按点名'),
+    'reclamation':('生息演算商店','本期生息玩法对应货币','核实主题、商品表与预算；不为兑奖另开刷分或重置存档'),
+    'potential':('自动提升潜能','干员信物','不是领奖；仅本人授权范围，未授权不得使用通用信物'),
+    'stronghold':('卫戍协议 → 功勋兑换处','卫戍认证','不是通用活动商店；免费已达成奖励 → 获授权才按有限库存兑 → 再领累计消费奖励')}
+
+
+def gui_plan(feature):
+    keys=list(GUI_TOOLS) if feature=='all' else [feature]
+    if any(k not in GUI_TOOLS for k in keys):raise ValueError('未知 MAA 小工具')
+    return dict(status='plan_only',game_actions=0,spending_submitted=False,tools=[
+        dict(id=k,entry=GUI_TOOLS[k][0],currency=GUI_TOOLS[k][1],rule=GUI_TOOLS[k][2],
+             auto_execute=False) for k in keys])
+
 
 def _shop_image(path):
     import hashlib

@@ -81,11 +81,23 @@ def seal_queue(v,selected,states,queue_ok,freeze=None):
 
 
 def seal_extras(v,summary):
+    tail=summary.get('event_toolbox_tail') or {}
+    if tail.get('evidence'):
+        from pathlib import Path
+        from ark_host.cooperation_v1 import read_message
+        p=Path(tail['evidence'])
+        if p.name=='plan.json' and p.parent.name==v.get('run_id') and p.parent.parent.name=='daily_event_extras':
+            plan=read_message(p);results=plan.get('results') or [];tasks=plan.get('tasks') or []
+            if (tasks and plan.get('run_id')==v['run_id'] and plan.get('event')==tail.get('event')
+                    and plan.get('status') in ('effect_verified','verified_skip')
+                    and [r.get('id') for r in results]==[t.get('id') for t in tasks]
+                    and all(r.get('status') in ('effect_verified','verified_skip') for r in results)):
+                tail['status']=plan['status']
     # These are optional account modules in this recipe, not required tail chains.
     # Keep their own outcome (including a material shortage); absence is not a failure.
     v['optional']={k:{f:x[f] for f in ('status','complete','operator','branch','target','evidence')
                       if f in x and isinstance(x[f],(bool,str,int))}
-                   for k in ('operator_training','operator_modules','voucher_exchange_plan','event_signin_component')
+                   for k in ('operator_training','operator_modules','voucher_exchange_plan','event_signin_component','event_toolbox_tail')
                    if isinstance((x:=summary.get(k)),dict) and x.get('status')}
     base=summary.get('base_333') or {}
     if 'Infrast' in v['selected_chains'] and base:
@@ -139,6 +151,8 @@ def project(report,v,run_id):
     stamina=report.get('stamina_validation') or {}
     if (stamina.get('verified') is not True or stamina.get('conflicts') or
             (stamina.get('final') or {}).get('verified') is not True):issues.append('本轮理智核验未完成')
+    if (s.get('event_toolbox_tail') or {}).get('status') in ('pending','needs_review','needs_effect_review','needs_owner_reconciliation'):
+        issues.append('当期小游戏／有限库存商店尚待核实；不重打日常关卡')
     business_ok=not issues
     clean=report.get('all_cleaned') is True
     if not clean:issues.append('本轮清理未核验')

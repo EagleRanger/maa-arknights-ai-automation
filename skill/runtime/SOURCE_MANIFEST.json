@@ -1,5 +1,5 @@
 {
-  "version": "1.2.7",
+  "version": "1.2.8",
   "kind": "source-integrity-only",
   "files": [
     {
@@ -114,8 +114,8 @@
     },
     {
       "path": "ark.py",
-      "bytes": 22104,
-      "sha256": "1f238d1029a7cfc0018297bb308c9c07e91edf44d2572a0eec9b8d3ee0dcaa72"
+      "bytes": 21374,
+      "sha256": "e2af3f57f2eb1f50b27b022e9bba3deb7558249344d35a3ce15202e57bfefb02"
     },
     {
       "path": "ark_host/__init__.py",
@@ -373,6 +373,11 @@
       "sha256": "cadcbd4cdda4a09a2e53ca39b7661e8da7a54918425cd449826ef6efcf45e3ec"
     },
     {
+      "path": "config/event_toolbox_profiles.json",
+      "bytes": 944,
+      "sha256": "056571a3789526ca09bcafa9d37a7c922d90279c90b2f5f5232e9d8014ffc05d"
+    },
+    {
       "path": "config/game_runtime_target_v1.example.json",
       "bytes": 133,
       "sha256": "7b21b2a1839c7df1b6149b6fafb7f2ff35c2fd141e8058f5db487f7177b8a897"
@@ -394,8 +399,8 @@
     },
     {
       "path": "config/receiver_profile.example.json",
-      "bytes": 477,
-      "sha256": "c1f52e093c39fd0aa4b110b464bbe5a61b33389cb90685aff606937f9f991272"
+      "bytes": 559,
+      "sha256": "10f3caa8c171cc33106aaed15ed2042245d31aaa79804ce592d51c1f395e901f"
     },
     {
       "path": "config/roguelike_tree_revisions.json",
@@ -623,6 +628,11 @@
       "sha256": "540d62cf5b5c26d7b42c364845a59a615704247dab0cb29675314b8fffbe5a66"
     },
     {
+      "path": "daily_event_toolbox_v1.py",
+      "bytes": 22200,
+      "sha256": "b68bc805076d3586a1ad3a92013b26bd28e062dec45f872ccb49ea026f468360"
+    },
+    {
       "path": "daily_event_ui_v14.py",
       "bytes": 3246,
       "sha256": "5092c207826bd9cbc94b90788f5d45c2e36e779b08972ce8abfe74d085e70f9b"
@@ -634,8 +644,8 @@
     },
     {
       "path": "daily_execution_vector_v1.py",
-      "bytes": 16500,
-      "sha256": "85d5ac785e3ea01a216e849c8da4a8fd3387974b84d9ee5854f9317d22a20547"
+      "bytes": 17585,
+      "sha256": "1978f07669fd54415f4021ef9c197ba81f9feaab1c17548f2f06793f1a8ac630"
     },
     {
       "path": "daily_fast_proxy_budget_v2.py",
@@ -814,8 +824,8 @@
     },
     {
       "path": "daily_post_run_review_v1.py",
-      "bytes": 9769,
-      "sha256": "65a9908fab6aa7e633e9afbc08f2f95a4460548263dd946beb1a78cb590f157b"
+      "bytes": 10807,
+      "sha256": "84ec337af2eb65d84d276497d5fb44dab2924b97cb799a8f04bf8e07fd3a862c"
     },
     {
       "path": "daily_post_run_review_v2.py",
@@ -1273,6 +1283,11 @@
       "sha256": "28587bc131a166f0ba82984824dc406018e9372ad944c3f99a02a5cdad02278d"
     },
     {
+      "path": "event_shop_settlement_v1.py",
+      "bytes": 4666,
+      "sha256": "2eda979e96b7af406019cc94058a3642a7cd052c9bbac59c4c7ea6ffcdab8283"
+    },
+    {
       "path": "event_signin_discovery_v6.py",
       "bytes": 13152,
       "sha256": "c305a7d1b31ddc26be9b7be746e571f32b140ab4c499620eabc110f6a5781086"
@@ -1373,6 +1388,11 @@
       "sha256": "a97749c0dc7e0bd952c654eb4863827a3c580e1c38934740c342ab85e0c003ac"
     },
     {
+      "path": "event_toolbox_gui_v1.py",
+      "bytes": 12428,
+      "sha256": "18cee2462185a4c6554ff351afe0aae2f339da8b2fb99779fcfe03ed76d8ce32"
+    },
+    {
       "path": "event_wish_wall_v1.py",
       "bytes": 9312,
       "sha256": "ee319c461835a30312e1fe25725eda70d81bff31a9e6403f0160077c28e4a13f"
@@ -1439,8 +1459,8 @@
     },
     {
       "path": "maa_daily_update_policy_v1.py",
-      "bytes": 5233,
-      "sha256": "a9e7534e05534eaf88362f51971ad5c1ff48f2e57af9d2f59df2ff69103af7a3"
+      "bytes": 6196,
+      "sha256": "7f7471c279a9963748abd6ffb4ee9fa2cdda0b625b298ff2b0a82a172f78e1e7"
     },
     {
       "path": "maa_home_entry_compat_v2.py",
@@ -1514,8 +1534,8 @@
     },
     {
       "path": "maa_utility_custom_v1.py",
-      "bytes": 6452,
-      "sha256": "b2fd657278545072675b934a22ea2e2f98bcbcaf8a906074e8c0a04c3365cacd"
+      "bytes": 6854,
+      "sha256": "4819271504cd53022819aec19f23949e9b3f3bd3ecb1877ff1f121d915e403fe"
     },
     {
       "path": "maa_window_handle_v2.py",
@@ -1739,8 +1759,8 @@
     },
     {
       "path": "receiver_catalog_v1.py",
-      "bytes": 17255,
-      "sha256": "7de2c8eb9daf06d99c4ef3207d5d0d12fad6e7024c26c18b1c1c576702e8f9e8"
+      "bytes": 17700,
+      "sha256": "0597235043dc41b0dd7d61381702c2c62d812df7087ff7685d2a1c34e4b2ebca"
     },
     {
       "path": "receiver_farm_scope_v1.py",
@@ -1749,8 +1769,8 @@
     },
     {
       "path": "receiver_goals_v1.py",
-      "bytes": 12700,
-      "sha256": "dd9f223d4257b5c6aebfde72fce4c40b39939d96e3c835615bf22a3e5269b186"
+      "bytes": 13369,
+      "sha256": "8034a2b5b9fe95506fc6fbeb315947b7ca756e0ee074abb1baf5f0830c3acdb7"
     },
     {
       "path": "receiver_operations_v1.py",
@@ -1769,8 +1789,8 @@
     },
     {
       "path": "receiver_setup_v1.py",
-      "bytes": 21878,
-      "sha256": "bf0cc11ec78a325412ad8cf31e88125d53b5835c883fdb572b52c077631546df"
+      "bytes": 22362,
+      "sha256": "7b01794aa48232094c37c61b40ff09ad55c27db9286ec2733e1a3a35e39b4f84"
     },
     {
       "path": "receiver_sss_formation_v1.py",
@@ -2854,8 +2874,8 @@
     },
     {
       "path": "stronghold_badges_trial_v1.py",
-      "bytes": 2253,
-      "sha256": "663f2e7127f6c2252b2e1159ce258c341b54a85cfaee662ea512819110446a37"
+      "bytes": 1050,
+      "sha256": "220191db073d3dbe1af978c73481ebe3c568315ced90cc9f030d556e1cb116b9"
     },
     {
       "path": "tests/probe_receiver_assembly_v1.py",
@@ -2924,13 +2944,18 @@
     },
     {
       "path": "tests/test_receiver_entry_v1.py",
-      "bytes": 34000,
-      "sha256": "f812fb0cd43a9425873553c87a34a5a24bc17a4a38e979a6f5064d2300e3058d"
+      "bytes": 33236,
+      "sha256": "c014379cab282087ce874dc9d5fd137cbebfc2dcba1f1a683f920c2dcb739d0e"
     },
     {
       "path": "tests/test_receiver_execution_evidence_v127.py",
       "bytes": 8900,
       "sha256": "ec2f633a375bccc186fbd71af6666af17e5f610c3833f4a9abf10d06a9314352"
+    },
+    {
+      "path": "tests/test_receiver_maa_release_gates.py",
+      "bytes": 1925,
+      "sha256": "3bb315534d669aedbdeab190f5c1531898fd1750d59bdaf6eada1e61788fca31"
     },
     {
       "path": "tests/test_receiver_paradox_v1.py",
@@ -2989,8 +3014,8 @@
     },
     {
       "path": "tools/build_receiver_manifest_v1.py",
-      "bytes": 3498,
-      "sha256": "42fb4f97345f60dcf388ae2cc57831ea80623d95fabc8ff29fee705728be7fa5"
+      "bytes": 3788,
+      "sha256": "fa671e104c3899d3a3ef08f5cb9aace9354f00b0ab9ecab4677449f42c56484d"
     },
     {
       "path": "tools/collect_portable_resources_v1.py",
@@ -3006,6 +3031,11 @@
       "path": "tools/feature_acceptance_session_v1.py",
       "bytes": 6799,
       "sha256": "5f3ee846ccfaa05c6fd78b5a326e20fedaa241359e5ed40d8900cc90cb9ee531"
+    },
+    {
+      "path": "tools/maa_gui_control_v1.py",
+      "bytes": 8761,
+      "sha256": "63b7dd7c710d86c70275c8714b4346ee6d18381fa7e1045eb235fcc60c2425cf"
     },
     {
       "path": "tools/module_unlock_trial.py",
@@ -3048,6 +3078,11 @@
       "sha256": "f834f02062356193e0078861ef124d4f25747b55e9dfe8256189e03ca5d402ad"
     },
     {
+      "path": "tools/reconcile_event_gui_receipt_v1.py",
+      "bytes": 10168,
+      "sha256": "b797e213dd27f6c7fcc5d06254d6d22d8fd77538866b7297258742716955d364"
+    },
+    {
       "path": "tools/red_catalyst_trial.py",
       "bytes": 3952,
       "sha256": "9cb0bffd7fcf83c863fe9489ae2adb7e2b0327f609073a753d14b23732e30282"
@@ -3063,6 +3098,11 @@
       "sha256": "49964dc569ba34a904517fb478cc89f61103e775658d912f72fe31da3a2d9d72"
     },
     {
+      "path": "tools/review_event_toolbox_effect_v1.py",
+      "bytes": 1285,
+      "sha256": "59005aa0e74a3e0e6e01eb539c492daf5649afbf481672c020ce4d217d2cf2c7"
+    },
+    {
       "path": "tools/run_module_missions_v2.py",
       "bytes": 2941,
       "sha256": "7243308b649804e9f232754b8ae38e4eb1276cda2b62a10e7833ce73ee79ffea"
@@ -3074,8 +3114,8 @@
     },
     {
       "path": "tools/run_spa_trial_v1.py",
-      "bytes": 10557,
-      "sha256": "e09cb75b4eaae3215dee16e82a9e9e7d2370eb39bc50e574367a59ae8014b2ab"
+      "bytes": 2500,
+      "sha256": "2709a8974d7aaa378c10126a672313c07f8e88bc6838bbb7af3d97d5f4e5fce7"
     },
     {
       "path": "tools/run_training_room_probe_v1.py",
@@ -3144,8 +3184,8 @@
     },
     {
       "path": "voucher_exchange_plan_v1.py",
-      "bytes": 15049,
-      "sha256": "bac26c588233fd9f2337036deb4e2b280a38b319f561e04a2b3faacda695b6cd"
+      "bytes": 16401,
+      "sha256": "2eb9f496f50c9160db2f3d17dadaa225d971883c4bcd44b0b406d88cbe27d5ed"
     },
     {
       "path": "workshop_materials_v1.py",

@@ -10,8 +10,7 @@ from pathlib import Path
 import threading
 import time
 
-TASKS={'committee':'MiniGame@WartimePressCommittee@Begin',
-       'green':'GreenTicket@Store@Begin','yellow':'YellowTicket@Store@Begin'}
+TASKS={'committee':'MiniGame@WartimePressCommittee@Begin'}
 
 def _paradox_run_marker(out,chain,task,status,timeout):
     """Two small snapshots only. No GUI, screenshot or gameplay success implied."""
@@ -30,7 +29,11 @@ def run(app,kind,output,*,timeout=180):
 
 def _submit(app,chain,params,kind,output,*,timeout):
     """Shared transport; caller owns page identity and the interpretation of effects."""
-    if chain not in ('Custom','ParadoxCopilot','StrongholdProtocol','OperBox','OperProgress','Depot'):raise ValueError('unsupported native task')
+    if chain=='Custom' and any(str(n).startswith(('GreenTicket@Store@','YellowTicket@Store@')) for n in params.get('task_names',())):
+        raise ValueError('绿票、黄票自动支付未通过预算与到账实测；请使用规划或只读接口')
+    if chain=='StrongholdProtocol' or (chain=='Custom' and any(str(n).startswith('StrongholdProtocol@') for n in params.get('task_names',()))):
+        raise ValueError('刷角标须使用 MAA.exe 桌面版，不允许后台直接提交核心')
+    if chain not in ('Custom','ParadoxCopilot','OperBox','OperProgress','Depot'):raise ValueError('unsupported native task')
     if chain in ('OperBox','Depot') and params!={}:raise ValueError('inventory scan takes no development parameters')
     if chain=='OperProgress':
         plans=params.get('plans')

@@ -12,6 +12,24 @@ def game_day():
     return (datetime.now().astimezone() - timedelta(hours=4)).date().isoformat()
 
 
+def observe_install_identity(app):
+    """Notice manual/OTA changes at the real startup boundary. No network or game actions."""
+    try:
+        root=Path(app._maa_install_root())
+        version=app._maa_version_from_deps(str(root))
+        resource=read_message(root/'resource/version.json').get('last_updated')
+        if not version or not resource:return
+        now={'version':str(version),'resource':str(resource)}
+        path=Path(app.OUTPUT_DIR)/'maa_update_policy'/'installed_identity.json'
+        old=read_message(path)
+        if old==now:return
+        if old.get('version') and old.get('resource'):
+            app._RUN_SUMMARY['maa_observed_identity_change']={'from':old,'to':now,'source':'installed_files'}
+        atomic_json(path,now)
+    except (OSError,ValueError,AttributeError,TypeError):
+        return  # Do not block the daily or infer that an update happened.
+
+
 def update_dialog(ua, app, accept):
     from maa_window_handle_v2 import inventory
     for row in inventory(app.MAA_PATH):
@@ -40,6 +58,7 @@ def boundary(app):
     state = dict(phase='daily_active' if saved_at_entry.get('game_day') == game_day()
                  else 'initial_startup', deferred=False)
     last_poll = [0.0]
+    observe_install_identity(app)
 
     def config():
         p = Path(app.MAA_CONFIG) / 'gui.new.json'
@@ -77,6 +96,7 @@ def boundary(app):
         return original_launch()
 
     def settle_initial():
+        observe_install_identity(app)
         app._RUN_SUMMARY['maa_update_policy'] = state
         if state['phase'] != 'initial_startup':
             return

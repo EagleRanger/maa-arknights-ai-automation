@@ -366,7 +366,10 @@ def assembled(data, checked, main=None, root=ROOT, operations=()):
                     if main is not None:
                         return main(app)
                     run_id=sys.argv[sys.argv.index('--run-id')+1] if '--run-id' in sys.argv else None
-                    with execution_vector(app,run_daily,run_id),patch.object(run_daily, 'ENGINE_SHA256', sha(Path(root) / run_daily.ENGINE_FILE)):
+                    from daily_event_toolbox_v1 import boundary as event_toolbox
+                    from contextlib import nullcontext
+                    opted=data.get('enable_event_toolbox_in_daily') is True and data.get('game_package') in ('com.hypergryph.arknights','com.hypergryph.arknights.bilibili')
+                    with (event_toolbox(app,run_id) if opted else nullcontext()), patch.object(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',data.get('allow_finite_event_currency') is True,create=True), execution_vector(app,run_daily,run_id),patch.object(run_daily, 'ENGINE_SHA256', sha(Path(root) / run_daily.ENGINE_FILE)):
                         return original_main(*a, **k)
             stack.enter_context(patch.object(run_daily, 'main', final_consumer))
             stack.enter_context(patch.object(app, 'ENABLE_SSS_IN_FULL', data.get('enable_sss_in_daily') is True))
