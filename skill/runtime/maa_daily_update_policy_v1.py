@@ -30,9 +30,32 @@ def observe_install_identity(app):
         return  # Do not block the daily or infer that an update happened.
 
 
+def download_prompt(ua,app,rows):
+    mains={(r['pid'],r['hwnd']) for r in rows if r['visible'] and not r['enabled']
+           and not r['owner'] and r['title'].startswith('MAA') and r['class_name'].startswith('HwndWrapper[')}
+    matches=[r for r in rows if r['visible'] and r['enabled'] and r['title']=='新版本下载完成'
+             and (r['pid'],r['owner']) in mains and r['class_name'].startswith('HwndWrapper[')]
+    if len(mains)!=1 or len(matches)!=1:return None
+    match=matches[0]
+    dlg=ua.ControlFromHandle(match['hwnd'])
+    if not dlg or dlg.ProcessId!=match['pid'] or dlg.Name!=match['title']:return None
+    nodes=app._uia_descendants(dlg,max_depth=8)
+    body=''.join(''.join(str(n.Name).split()) for n in nodes if n.ControlTypeName=='TextControl')
+    if '是否立即更新MAA？（重启进程）' not in body:return None
+    buttons=[n for n in nodes if n.ControlTypeName=='ButtonControl' and n.IsEnabled and not n.IsOffscreen]
+    if sorted(str(n.Name).strip() for n in buttons)!=['确认','稍后']:return None
+    return {str(n.Name).strip():n for n in buttons}
+
+
 def update_dialog(ua, app, accept):
     from maa_window_handle_v2 import inventory
-    for row in inventory(app.MAA_PATH):
+    rows=inventory(app.MAA_PATH)
+    if any(r['visible'] and r['title']=='新版本下载完成' for r in rows):
+        buttons=download_prompt(ua,app,rows)
+        if not buttons or app._maa_task_queue_running() is not False:return False
+        buttons['确认' if accept else '稍后'].GetInvokePattern().Invoke()
+        return True
+    for row in rows:
         if not row['visible'] or not row['enabled'] or '更新' not in row['title']:
             continue
         root = ua.ControlFromHandle(row['hwnd'])

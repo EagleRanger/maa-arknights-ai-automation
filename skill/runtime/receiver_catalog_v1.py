@@ -29,11 +29,13 @@ TASKS = (
     Capability('activity.stage', '活动普通/EX/突袭逐关作业与结果核验', 'ark_modules.domains.activity:stage', ('event', 'stage', 'layer')),
     Capability('activity.farm', '按实时理智和库存刷活动材料', 'ark_modules.domains.farming:farm', ('event',)),
     Capability('activity.rewards', '活动任务奖励核验与领取', 'ark_modules.domains.activity:rewards', ('event',)),
+    Capability('activity.finite_store', '同轮日常有限库存核验', 'receiver_store_followup_v1:run',
+               ('event','shop','currency','source_run_id','uid','finite_only'),maturity='testing'),
     Capability('activity.press', '战时新闻委员会逐份检查和处理', 'event_press_committee_v2:service', maturity='event-specific'),
     Capability('activity.signin', '当期签到/许愿墙弹层与首页入口处理', 'event_signin_discovery_v6:service',
         notes='通过已有首页导航链处理当前有效活动；不存在的活动跳过'),
     Capability('mainline.stage', '指定主线关卡推进', 'ark_modules.domains.mainline:mainline', ('stage', 'layer', 'max_attempts')),
-    Capability('resource.farm', '用户明确指定的资源关刷取', 'ark_modules.domains.farming:resource', ('stage', 'times')),
+    Capability('resource.farm', '用户明确指定的资源关刷取', 'ark_modules.domains.farming:limited_resource', ('stage', 'times')),
     Capability('periodic.sss', '保全编队、作业和本周期领奖', 'ark_modules.domains.periodic:sss'),
     Capability('sss.formation', '只完成保全20人编队，不开战', 'arknights_daily_runtime_v12:_configure_sss_formation',
         ('region', 'job', 'profile'), notes='内部导航至该区域准备/编队页；名单来自用户账号/作业，不中止已有委托、不开始战斗'),
@@ -131,9 +133,20 @@ def validate(task, inputs):
         raise ValueError('这是扩展/待接入接口，不冒称自动执行：' + row.implementation + '；' + row.notes)
     if not isinstance(inputs, dict):
         raise ValueError('inputs 必须为 JSON 对象')
+    if 'trade_first' in inputs and (task!='goal.base' or type(inputs['trade_first']) is not bool):
+        raise ValueError('trade_first 只能用于动态 333 完整换班，取 true 或 false')
     missing = [name for name in row.inputs if name not in inputs]
     if missing:
         raise ValueError('本任务缺参数：' + ', '.join(missing))
+    if task=='activity.finite_store' and (set(inputs) not in (set(row.inputs),set(row.inputs)|{'closed_source','receipt_sha256'})
+            or ('closed_source' in inputs and (
+                not re.fullmatch(r'outputs/[A-Za-z0-9_-]+/receipt\.json',str(inputs['closed_source']))
+                or not re.fullmatch(r'[A-Fa-f0-9]{64}',str(inputs['receipt_sha256']))))
+            or inputs['finite_only'] is not True
+            or not re.fullmatch(r'daily-[0-9]{8}-[\w-]+',str(inputs['source_run_id']))
+            or not re.fullmatch(r'\d{6,12}',str(inputs['uid']))
+            or not all(isinstance(inputs[k],str) and inputs[k].strip() for k in ('event','shop','currency'))):
+        raise ValueError('必须绑定原日常、账号、本期商店、活动币及有限库存范围')
     if task == 'operator.paradox':
         from paradox_batch_v1 import options
         options(inputs)
@@ -190,6 +203,11 @@ def validate(task, inputs):
     if task == 'mainline.stage' and (inputs['layer'] not in ('normal', 'hard') or
             type(inputs['max_attempts']) is not int or not 1 <= inputs['max_attempts'] <= 5):
         raise ValueError('主线layer为normal/hard，max_attempts为1到5')
+    if 'growth_budget' in inputs:
+        if task != 'roguelike.growth' or inputs.get('theme') != 'BlackFlow':
+            raise ValueError('growth_budget 仅适用于黑流成长专项')
+        from roguelike_growth_nodes_v2 import budget
+        budget(inputs['growth_budget'])
     if task.startswith('roguelike.') and task not in ('roguelike.long', 'roguelike.watch'):
         if inputs.get('theme') not in ('Phantom', 'Mizuki', 'Sami', 'Sarkaz', 'JieGarden', 'BlackFlow'):
             raise ValueError('请选择目录中已适配的肉鸽主题')

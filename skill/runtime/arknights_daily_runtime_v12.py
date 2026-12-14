@@ -2348,14 +2348,16 @@ def start_log_viewer(log_file=None, status_file=None, title=None, status_text=No
         stop_file = os.path.join(BASE, "outputs", "log_viewer.stop")
         if os.path.exists(stop_file):
             os.remove(stop_file)
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [pythonw, viewer],
             cwd=SCRIPT_DIR,
             env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        log("  🪟 已请求启动实时日志悬浮窗")
-        return True
+        from visible_window_v1 import wait_visible
+        shown = wait_visible(proc, env.get("ARKNIGHTS_LOG_TITLE") or "明日方舟自动化运行日志")
+        log("运行日志窗口已显示" if shown else "未核实日志窗在当前桌面可见；查看 outputs/auto_run.log", "INFO" if shown else "WARN")
+        return bool(shown)
     except Exception as e:
         log(f"  ⚠️ 启动日志悬浮窗失败: {e}", "WARN")
         return False
@@ -2421,20 +2423,23 @@ def _local_process_pid_exists(pid):
         return False
 
 def log(msg, level="INFO"):
-    """统一日志输出"""
+    """Keep the full UI/file log; normal launchers need only actionable console output."""
     ts = datetime.now().strftime("%H:%M:%S")
     line = f"[{ts}][{level}] {msg}"
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except (OSError, UnicodeError):
+        pass  # Fall back to stdout, even in summary mode, if logging failed.
+    else:
+        if (os.environ.get("ARK_CONSOLE_DETAIL") == "summary" and level.upper() in ("INFO","DEBUG")
+                and not re.search(r"ARK_|PROJECT_ATTENTION|[⚠❌⛔]|失败|拒绝|异常|未核实|未确认|中断|需要处理|窗口已显示", str(msg))):
+            return
     try:
         print(line, flush=True)
     except UnicodeEncodeError:
         encoding = getattr(sys.stdout, "encoding", None) or "gbk"
         print(line.encode(encoding, errors="replace").decode(encoding), flush=True)
-    # 同时写入日志文件
-    try:
-        with open(LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except:
-        pass
 
 
 def _close_maacore_screenshot_bridge():
@@ -2593,40 +2598,6 @@ def _find_stage_node_text(items, stage_name):
     candidates.sort()
     return candidates[0][2]
 
-
-def _find_episode_position(items, chapter, chapter_name="", min_y=320, max_y=920):
-    """在主题曲卡片或概览底栏中容错定位 EP。
-
-    实机中 ``EP`` 与数字经常被拆成两个 OCR 项，章节中文名也常有一个字
-    误识别。这里仅在章节卡片的纵向区域内做有限模糊匹配，避免把正文数字
-    当成章节入口。
-    """
-    chapter = int(chapter)
-    candidates = []
-    ep_tokens = []
-    for item in items or []:
-        if not isinstance(item, tuple) or len(item) < 3:
-            continue
-        text, x, y = str(item[0]).strip(), int(item[1]), int(item[2])
-        if not (min_y <= y <= max_y):
-            continue
-        compact = re.sub(r"[^A-Z0-9\u4e00-\u9fff]", "", text.upper())
-        if re.search(rf"EP0*{chapter}(?!\d)", compact):
-            return (x, y)
-        if re.fullmatch(rf"0*{chapter}", compact):
-            candidates.append((x, y))
-        if compact == "EP":
-            ep_tokens.append((x, y))
-        if chapter_name:
-            chinese = re.sub(r"[^\u4e00-\u9fff]", "", text)
-            if chapter_name in chinese:
-                return (x, y)
-            if len(chinese) >= 3 and SequenceMatcher(None, chinese, chapter_name).ratio() >= 0.60:
-                return (x, y)
-    for x, y in candidates:
-        if any(abs(x - ex) <= 100 and abs(y - ey) <= 100 for ex, ey in ep_tokens):
-            return (x, y)
-    return None
 
 def tap(x, y):
     """ADB点击"""
@@ -3137,27 +3108,6 @@ def _is_stage_detail_text(text):
     ))
 
 
-def _normalize_full_chapter_map(tag="normalize_map"):
-    """确保离开关卡详情抽屉，处于能看到多个节点和EPISODE切换器的完整地图。"""
-    for attempt in range(3):
-        p = shot(f"{tag}_{attempt}")
-        text = ocr_text(p)
-        numbers = _chapter_numbers_from_text(text)
-        # 右侧详情抽屉展开时，底层章节地图仍可见且可直接操作其它节点。
-        # 同章至少两个节点是地图上下文的直接证据，不应为了关抽屉退回主页重走导航。
-        if numbers and max(numbers.count(n) for n in set(numbers)) >= 2:
-            return True
-        if _is_stage_detail_text(text):
-            log("  [章节地图] 仅检测到单关详情，按back恢复地图节点")
-            back()
-            wait(3)
-            continue
-        if numbers:
-            return True
-        wait(2)
-    return False
-
-
 def _verify_target_chapter_map(ch, tag="chapter_verify", retries=2):
     """严格确认当前是目标章节地图，不以页面类型或章节名片段代替。"""
     for attempt in range(retries):
@@ -3180,109 +3130,6 @@ def _verify_target_chapter_map(ch, tag="chapter_verify", retries=2):
             wait(2)
     return False
 
-
-def _detect_current_chapter(tag="chapter_detect"):
-    """从当前章节地图的关卡编号判断章节；返回None表示无法确认。"""
-    if get_state() != "chapter_map":
-        return None
-    if not _normalize_full_chapter_map(f"{tag}_normalize"):
-        return None
-    text = ocr_text(shot(tag))
-    numbers = _chapter_numbers_from_text(text)
-    if not numbers:
-        return None
-    # 地图可能同时出现多个同章关卡，取出现次数最多的章节号。
-    return max(set(numbers), key=lambda value: (numbers.count(value), value))
-
-
-def _read_episode_nav(tag="episode_nav"):
-    """只扫描右下角章节导航ROI，返回{章节号: 全屏点击坐标}。"""
-    from PIL import Image
-    full_path = shot(tag)
-    left, top, right, bottom = 1400, 880, 1880, 1080
-    crop_path = os.path.join(SCREEN_DIR, f"{tag}_roi.png")
-    with Image.open(full_path) as image:
-        crop = image.crop((left, top, right, bottom))
-        try:
-            crop.save(crop_path)
-        finally:
-            crop.close()
-
-    positions = {}
-    items = ocr(crop_path)
-    for item in items:
-        if not isinstance(item, tuple) or len(item) < 3:
-            continue
-        text, x, y = str(item[0]).strip(), item[1], item[2]
-        match = re.fullmatch(r'(\d{1,2})', text)
-        if match:
-            chapter = int(match.group(1))
-            positions[chapter] = (left + x, top + y)
-    log(f"  [右下角章节导航] 识别={positions}")
-    return positions
-
-
-def _enter_chapter_from_overview(ch, tag="overview_resume"):
-    """若当前是目标章节概览，点击右下角“前往章节”；否则返回None。"""
-    name = CHAPTER_NAMES.get(ch, "")
-    p = shot(tag)
-    items = ocr(p)
-    text = ocr_text(p)
-    compact = re.sub(r'\s+', '', text)
-    identity_ok = (name and name in text) or f"EP{ch}" in compact
-    if not identity_ok:
-        return None
-    go_pos = find_text(items, "前往章节", exact=False) or find_text(items, "前往", exact=False)
-    if not go_pos:
-        go_pos = POS_GO_CHAPTER
-    log(f"  [章节概览] 已确认{name}/EP{ch}，点击前往章节 @{go_pos}")
-    tap(*go_pos)
-    wait(5)
-    return _verify_target_chapter_map(ch, f"{tag}_final", retries=3)
-
-
-def _navigate_to_older_chapter(target_ch, max_steps=10):
-    """利用地图右下角“上一EPISODE”逐章回退，并逐步验证结果。"""
-    if not _normalize_full_chapter_map("episode_chain_normalize"):
-        log("  [章节链] 无法进入完整章节地图", "ERROR")
-        return False
-    current = _detect_current_chapter("episode_chain_start")
-    if current is None or current <= target_ch:
-        return current == target_ch
-
-    for step in range(max_steps):
-        if current == target_ch:
-            return True
-        if current < target_ch:
-            return False
-
-        nav = _read_episode_nav(f"episode_chain_{current}")
-        previous = current - 1
-        if previous not in nav:
-            log(f"  [章节链] 严格顺序要求{current}→{previous}，但右下角未识别到{previous}: {nav}", "WARN")
-            return False
-
-        switched = False
-        for click_attempt in range(3):
-            tap(*nav[previous])
-            wait(5)
-            after_nav = _read_episode_nav(f"episode_chain_after_{previous}_{click_attempt}")
-            # 切换成功后，中间“当前进度”数字应变成previous。
-            if previous in after_nav:
-                # 用完整地图编号再做一次最终确认，避免只看导航条误判。
-                new_current = _detect_current_chapter(f"episode_chain_map_after_{previous}")
-                if new_current == previous:
-                    switched = True
-                    break
-            log(f"  [章节链] 点击{click_attempt+1}次后尚未切到{previous}章，原地重试", "WARN")
-            nav = after_nav or nav
-        if not switched:
-            log(f"  [章节链] 期望进入{previous}章，3次点击均未确认，停止", "ERROR")
-            return False
-        log(f"  [章节链] {current}章 → {new_current}章 ✅")
-        current = new_current
-
-    return current == target_ch
 
 def _dismiss_announcement_overlay():
     """Close the full-screen login announcement only after semantic confirmation.
@@ -3327,7 +3174,7 @@ def _event_page_attention(reason, stage="", battle_result=None, observations=Non
     path = publish_page_attention(OUTPUT_DIR, run_key, stage, reason, observations, battle_result)
     _RUN_SUMMARY["page_attention"] = {"status": "pending", "path": path,
                                     "reason": reason, "battle_result": battle_result}
-    log(f"⛔ 页面异常已留截图/OCR，待执行通道回传项目: {path}", "ERROR")
+    log(f"⛔ 页面未核实。当前 AI 先查本轮记录，不重复操作：{path}", "ERROR")
     return False
 
 
@@ -3517,278 +3364,90 @@ def goto_main_menu():
     log("❌ 无法回主界面", "ERROR")
     return False
 
-def goto_chapter(ch):
-    """导航到指定章节地图。
+def goto_chapter(ch, *, from_chapter=False):
+    """Use the current controller until the numbered chapter map is verified."""
+    from maa_mainline_index_v1 import navigate
+    app = sys.modules[__name__]
+    frame = shot("chapter_entry_current")
+    initial = frame, ocr(frame)
+    result = navigate(app,ch,*initial)
+    if result is not None:
+        return result
+    if from_chapter:
+        return _event_page_attention("chapter_navigation_unverified", f"EP{ch:02d}",
+                                     observations=[{"screenshot": frame,
+                                                    "ocr": "\n".join(str(s) for s,x,y in initial[1])}])
+    terminal = _terminal_home_frame(observed=initial)
+    return terminal is not None and navigate(app,ch,*terminal) is True
 
-    已在完整章节地图时，可优先使用右下角严格连续的EPISODE链。
-    根本路径固定为：主页→终端→左下角曲谱→主题曲→章节概览→前往章节。
-    终端中间卡片只是“上次主题曲位置”快捷入口，禁止用于指定章节导航。
-    """
-    name = CHAPTER_NAMES.get(ch, "")
-    log(f"→ 第{ch}章 {name} (正统4步+快捷入口)")
-
-    # 支持从已经打开的目标章节概览继续，不退回主页重走流程。
-    overview_result = _enter_chapter_from_overview(ch, "goto_chapter_overview_resume")
-    if overview_result is not None:
-        return overview_result
-
-    # 已在章节地图且是正确章节就不用动
-    if get_state() == "chapter_map":
-        if _verify_target_chapter_map(ch, "cur_ch"):
-            log(f"✅ 已在第{ch}章地图")
-            return True
-        current_ch = _detect_current_chapter("cur_ch_detect")
-        if current_ch and current_ch > ch:
-            ok = _navigate_to_older_chapter(ch)
-            if ok:
-                log(f"✅ 已通过EPISODE章节链切换到第{ch}章")
-                return True
-            log(f"  [章节导航] 右下角严格章节链在{current_ch}→{current_ch-1}处中断，改走终端曲谱根本路径", "WARN")
-        else:
-            log(f"  [章节导航] 当前章节={current_ch}，改走终端曲谱根本路径", "WARN")
-
-    # 🔴 2026-07-02 修复: 如果在其他章节地图, 必须先回主界面再重新导航
-    # 之前只检查chapter_map状态, 没检查是否是正确章节, 导致在第10章地图找11-2
-
-    # Step 0: 回主界面
-    if not goto_main_menu():
-        return False
-
-    # ===== Step 1: 主界面 → 点右上角 "终端" =====
-    # 用OCR动态定位"终端"文字位置 (比硬编码坐标更可靠)
-    log("  [Step1] 主界面 → 终端入口")
-    p1 = shot("step1_find_terminal")
-    items1 = ocr(p1)
-    terminal_pos = find_text(items1, "终端")
-    if terminal_pos:
-        tap(*terminal_pos)
-        log(f"  [Step1] OCR定位终端 @{terminal_pos}")
+def _terminal_home_frame(observed=None):
+    """The shared terminal step returns the exact verified frame to its consumer."""
+    from maa_mainline_index_v1 import terminal_home
+    from navigation_text_v1 import crop_read, key
+    if observed is None:
+        p=shot("terminal_current");items=ocr(p)
     else:
-        # 兜底: 用固定坐标
-        tap(*POS_TERMINAL)
-        log(f"  [Step1] 固定坐标 {POS_TERMINAL}")
-    wait(3)
+        p,items=observed
+    if terminal_home(items):return p,items
+    def home(rows):
+        s={key(t) for t,x,y in rows}
+        return {key('编队'),key('仓库')} <= s and bool(s & {key('任务'),key('公开招募'),key('采购中心')})
+    if not home(items):
+        if not goto_main_menu():return None
+        p=shot("terminal_source_home");items=ocr(p)
+        if not home(items):
+            log("❌ 首页身份未确认，不点终端", "WARN")
+            return None
+    def hits(rows):
+        return {(round(x),round(y)) for t,x,y in rows if key(t)==key('终端') and 920<x<=1920 and 85<=y<450}
+    matches=hits(items)
+    if not matches:matches=hits(crop_read(sys.modules[__name__],p,(920,85,1920,450)))
+    if len(matches)!=1:
+        log("❌ 当前首页未核到唯一终端入口，不点旧坐标", "WARN")
+        return None
+    tap(*matches.pop())
+    for i in range(3):
+        wait(1.5)
+        p=shot(f"terminal_arrival_{i}");items=ocr(p)
+        if terminal_home(items):
+            log("✅ 终端主界面")
+            return p,items
+    log("❌ 终端到达页未确认，保留当前页，不重复点按", "WARN")
+    return None
 
-    # ===== 检测当前页面状态 =====
-    p = shot("after_terminal")
-    items = ocr(p)
-    txt = ocr_text(p)
-
-    # ===== 快捷路径A: 已删除 (2026-07-01) =====
-    # 快捷入口"前往上一次作战"进入的是上一次打的关卡地图(如10-11),
-    # 不是目标关卡地图(如10-12), back退回后还是在错误关卡地图上找关卡,
-    # 必然失败。彻底删除, 永远走标准4步流程。
-
-    # ===== Step 2: 终端首页 → 点击左下角“曲谱” =====
-    log("  [Step2] 终端首页 → 点击左下角曲谱")
-    p_term = shot("terminal_home")
-    items_term = ocr(p_term)
-    score_pos = find_text(items_term, "曲谱", exact=False)
-    if not score_pos or score_pos[1] < 850:
-        score_pos = (470, 1000)  # 图1红框中心
-    tap(*score_pos)
-    wait(4)
-    log(f"  ✅ 已点击曲谱 @{score_pos}")
-
-    # ===== Step 3: 主题曲卡片页 → 选择目标中文名；找不到可先点任意章节 =====
-    log(f"  [Step3] 主题曲界面 → 找 [{name}] / EP{ch}")
-    pos3 = None
-    fallback_card = None
-    selected_target_directly = False
-    p = None
-    txt = ""
-    # 最多四步向新章节方向搜索，再用四步回到初始视口。0717旧实现横滑24次，
-    # 最后却点击第一次截图保存的陈旧坐标，EP13实际变成了EP00。
-    act2_swipes = [(1500, 540, 350, 540, 800)] * 4 + [(350, 540, 1500, 540, 800)] * 4
-    for attempt in range(len(act2_swipes) + 1):
-        p = shot(f"act2_search_{attempt}")
-        items = ocr(p)
-        txt = ocr_text(p)
-        pos3 = _find_episode_position(items, ch, name, min_y=320, max_y=920)
-        # 坐标只属于当前截图；每次横滑后必须覆盖，绝不复用旧视口坐标。
-        fallback_card = None
-        for fallback_ch, chapter_name in CHAPTER_NAMES.items():
-            candidate = _find_episode_position(items, fallback_ch, chapter_name, min_y=320, max_y=920)
-            if candidate:
-                fallback_card = candidate
-                break
-        if pos3:
-            tap(*pos3)
-            wait(4)
-            selected_target_directly = True
-            log(f"  ✅ 主题曲搜索{attempt}次后选择 [{name}] @{pos3}")
-            break
-        if attempt < len(act2_swipes):
-            swipe(*act2_swipes[attempt])
-            wait(2)
-    if not pos3:
-        if not fallback_card:
-            log(f"  ❌ 主题曲界面未找到任何章节卡片", "ERROR")
-            return False
-        tap(*fallback_card)
-        wait(4)
-        log(f"  ⚠️ 未直接找到{name}，先进入任意章节概览 @{fallback_card}")
-
-    # ===== Step 3B: 章节概览底部EP数组 → 校准到目标章节 =====
-    overview_ok = False
-    # 概览页不在主体区域滑动；只能点击底部可见的EP章节标签进行切换。
-    overview_swipes = [] if selected_target_directly else []
-    for attempt in range(len(overview_swipes) + 1):
-        p_overview = shot(f"overview_select_{attempt}")
-        items_overview = ocr(p_overview)
-        text_overview = ocr_text(p_overview)
-        compact_overview = re.sub(r'\s+', '', text_overview)
-        overview_go = (find_text(items_overview, "前往章节", exact=False)
-                       or find_text(items_overview, "前往", exact=False))
-        overview_target_pos = _find_episode_position(
-            items_overview, ch, name, min_y=780, max_y=1075,
-        )
-        identity_ok = (
-            name in text_overview
-            or re.search(rf"EP\s*0*{ch}(?!\d)", text_overview, re.I) is not None
-            or _find_episode_position(items_overview, ch, name, min_y=80, max_y=760) is not None
-        )
-        # 已从主题曲页直接点击目标中文名时，概览身份识别到中文名或EP任一即可；
-        # 最终仍由进入地图后的关卡前缀做强校验。
-        if identity_ok and (overview_go or selected_target_directly):
-            overview_ok = True
-            break
-        target_pos = overview_target_pos
-        if target_pos and target_pos[1] >= 780:
-            tap(*target_pos)
-            wait(3)
-            continue
-        # 目标未直接选中时，只允许点击当前可见的底部EP标签，不做主体横滑。
-    if not overview_ok:
-        log(f"  ❌ 章节概览底部未能校准到{name}/EP{ch}", "ERROR")
-        return False
-
-    # ===== Step 4: 章节概览页 → 点 "前往章节" =====
-    # 概览页特征: 左侧有剧情描述文字 + EP编号 + 章节名, 右下角有"前往章节"按钮
-    log("  [Step4] 概览页 → 前往章节")
-    p = shot("overview")
-    items = ocr(p)
-    txt = ocr_text(p)
-
-    go_btn = find_text(items, "前往章节", exact=False) or find_text(items, "前往", exact=False)
-    if go_btn:
-        tap(*go_btn)
-        wait(3)
-        log(f"  ✅ 前往章节 @{go_btn}")
-    else:
-        # 只有概览页仍明确包含目标章节时才允许使用已验证坐标。
-        target_mentioned = name in txt or f"EP{ch}" in txt.replace(" ", "")
-        if not target_mentioned:
-            log(f"  ❌ 概览页无法确认第{ch}章，拒绝固定坐标点击", "ERROR")
-            return False
-        tap(*POS_GO_CHAPTER)
-        wait(3)
-        log(f"  ⚠️ OCR未找到'前往', 使用固定坐标 {POS_GO_CHAPTER}")
-
-    # 最终确认
-    if _verify_target_chapter_map(ch, "final_map", retries=3):
-        log(f"✅ 第{ch}章 {name} 地图到达并确认")
-        return True
-
-    final_state = get_state()
-    txt_final = ocr_text(shot("final_map_failed"))
-    log(f"⚠️ 最终章节确认失败: state={final_state}, OCR={txt_final[:80]}", "WARN")
-    return False
 
 def goto_terminal_main():
-    """导航到终端主界面(资源关/剿灭入口)"""
-    if get_state() != "main_menu":
-        if not goto_main_menu():
-            return False
-    tap(*POS_TERMINAL)
-    wait(3)
-    p = shot("terminal_main")
-    text = ocr_text(p)
-    # 0714实机终端首页的稳定标题是英文ATTENTION / TO-DO LIST / MAIN THEME，
-    # 中文“主线/剿灭/物资筹备”可能完全不出现。页面状态和这些版面词任一成立即可。
-    terminal_markers = ["ATTENTION", "TO-DO LIST", "MAIN THEME", "SUDESTORY"]
-    if get_state() == "terminal_list" or any(k in text for k in terminal_markers) or \
-       any(k in text for k in ["物资筹备", "剿灭", "主线"]):
-        log("✅ 终端主界面")
-        return True
-    log(f"❌ 未进入终端: OCR={text[:100]}", "ERROR")
-    return False
+    """导航到已确认的终端；主线、活动、资源关和剿灭共用。"""
+    return _terminal_home_frame() is not None
 
 
 def goto_reclamation_tales_main():
-    """导航到沙洲遗闻无存档主界面；MAA本身不提供这段导航。"""
+    """生息与进度模块复用主题导航；此入口绝不删除旧演算。"""
+    from pathlib import Path
+    from permanent_progress_modules_v1 import ProgressUI
     p = shot("ra_entry_probe")
-    text = ocr_text(p)
-    if "沙洲遗闻" in text and "开始演算" in text:
-        log("✅ 已在沙洲遗闻无存档主界面（开始演算）")
-        return True
-    if "沙洲遗闻" in text and "继续演算" in text:
-        log("❌ 检测到沙洲遗闻已有存档；无存档模式可能删除存档，拒绝启动", "ERROR")
-        return False
-
-    if not goto_terminal_main():
-        return False
-
-    # 0715实机：终端底部x=1435为“长期探索”。
-    tap(1435, 1000)
-    wait(4)
-    p = shot("ra_longterm_exploration")
     items = ocr(p)
-    text = ocr_text(p)
-    if not ("集成战略" in text and "生息演算" in text):
-        log(f"❌ 未进入长期探索页: OCR={text[:120]}", "ERROR")
-        return False
-
-    # 两张卡片都有“查看全部主题”；只接受右侧生息演算区域的按钮。
-    view_all = next(
-        ((x, y) for label, x, y in items if "查看全部主题" in label and x > 1000),
-        None,
-    )
-    if not view_all:
-        log("❌ 生息演算卡片未找到右侧‘查看全部主题’", "ERROR")
-        return False
-    tap(*view_all)
-    wait(4)
-
-    p = shot("ra_theme_list")
-    items = ocr(p)
-    text = ocr_text(p)
-    enter_theme = find_text(items, "进入主题", exact=False)
-    if "沙洲遗闻" not in text or not enter_theme:
-        log(f"❌ 生息演算主题列表未识别到沙洲遗闻: OCR={text[:120]}", "ERROR")
-        return False
-
-    # 主题列表默认可能选中中间“重启锚点”；必须先点左侧沙洲遗闻卡。
-    tales_card = next(
-        ((x, y) for label, x, y in items if "沙洲遗闻" in label and x < 650),
-        None,
-    )
-    if not tales_card:
-        log("❌ 未找到左侧沙洲遗闻卡片，拒绝使用盲坐标", "ERROR")
-        return False
-    tap(*tales_card)
-    wait(3)
-
-    p = shot("ra_tales_selected")
-    items = ocr(p)
-    text = ocr_text(p)
-    enter_theme = find_text(items, "进入主题", exact=False)
-    if "沙洲遗闻" not in text or not enter_theme:
-        log("❌ 沙洲遗闻卡片选中后页面身份未确认", "ERROR")
-        return False
-    tap(*enter_theme)
-
-    for _ in range(8):
-        wait(4)
-        p = shot("ra_tales_main_wait")
-        text = ocr_text(p)
-        if "沙洲遗闻" in text and "开始演算" in text:
-            log("✅ 已进入沙洲遗闻无存档主界面（开始演算）")
-            return True
-        if "沙洲遗闻" in text and "继续演算" in text:
-            log("❌ 进入后发现已有存档；拒绝让MAA删除存档", "ERROR")
+    def state(rows):
+        text=" ".join(t for t,x,y in rows)
+        if '沙洲遗闻' not in text:return None
+        if '继续演算' in text:return 'saved'
+        return 'new' if '开始演算' in text else None
+    current=state(items)
+    if current is None:
+        try:
+            nav=ProgressUI(sys.modules[__name__],'Reclamation',Path(OUTPUT_DIR)/'reclamation_navigation')
+            arrived=nav.navigate(initial=dict(items=items,screenshot=p))
+            current=state(arrived['items'])
+        except (RuntimeError,OSError,ValueError) as exc:
+            log(f"❌ 生息主题导航未核实，保留现场：{exc}", "WARN")
             return False
-    log(f"❌ 进入沙洲遗闻后未出现‘开始演算’: OCR={text[:120]}", "ERROR")
+    if current=='saved':
+        log("❌ 沙洲遗闻已有存档，保留原演算，不启动无存档模式", "WARN")
+        return False
+    if current=='new':
+        log("✅ 已核沙洲遗闻无存档主界面")
+        return True
+    log("❌ 未核到沙洲遗闻开始演算页，不提交 MAA", "WARN")
     return False
 
 # ============================================================
@@ -5881,6 +5540,16 @@ def _refresh_windows_taskbar(reason=""):
         return False
 
 
+def _await_maa_window(ua, *, timeout=95):
+    """Wait for the owning WPF window, not an arbitrary desktop title or splash."""
+    until=time.monotonic()+timeout
+    while time.monotonic()<until:
+        window=_find_real_maa_window(ua)
+        if window:return window
+        wait(1)
+    return None
+
+
 def _launch_maa_for_background_control():
     """Launch MAA with an actual WPF window even from a hidden supervisor.
 
@@ -5969,14 +5638,9 @@ def _finalize_maa_update_before_control(ua, maa, wait_seconds=20):
     except Exception as exc:
         log(f"  ❌ MAA更新后重启失败: {exc}", "ERROR")
         return None
-    fresh = None
-    for _ in range(30):
-        wait(1)
-        fresh = _find_real_maa_window(ua)
-        if fresh:
-            break
+    fresh = _await_maa_window(ua)
     if not fresh:
-        log("  ❌ MAA更新后窗口30秒仍未出现", "ERROR")
+        log("  ❌ MAA更新后未核实真实窗口", "ERROR")
         return None
     wait(5)
     return fresh
@@ -6304,25 +5968,20 @@ def run_maa_copilot(json_path, allow_sss_deploy=False):
             except Exception as retry_error:
                 log(f"  ❌ MAA更新恢复后仍无法启动: {retry_error}", "ERROR")
                 return False
-        for i in range(30):
-            wait(1)
-            maa = _find_real_maa_window(ua)
-            if maa:
-                break
+        maa = _await_maa_window(ua)
         if not maa:
             # 官方更新器可能在首次启动后短暂替换/重启主程序。此时仍未
             # 开始战斗，允许清理空闲MAA并对同一作业重启一次。
-            log("  ⚠️ MAA窗口30秒未出现，执行一次更新后同任务重启", "WARN")
+            if _maa_process_ids():
+                log("  ⚠️ MAA 进程仍在但窗口未就绪，保留现场，不重复启动", "WARN")
+                return False
+            log("  ⚠️ MAA窗口与原进程均未出现，确认更新后恢复", "WARN")
             if not ensure_maa_install_ready(allow_recovery=True):
                 return False
             try:
                 _stop_idle_maa_for_update()
                 _launch_maa_for_background_control()
-                for _ in range(30):
-                    wait(1)
-                    maa = _find_real_maa_window(ua)
-                    if maa:
-                        break
+                maa = _await_maa_window(ua)
             except Exception as retry_error:
                 log(f"  ❌ MAA同任务重启失败: {retry_error}", "ERROR")
                 return False
@@ -6456,175 +6115,8 @@ def _find_control(root, ctrl_type, pos):
     return found[0]
 
 def run_maa_daily_tasks(enabled_tasks=None):
-    """执行MAA任务链；默认运行日常，也可显式指定任务类型。"""
-    import uiautomation as ua
-
-    # 保留显式清单，既便于审阅，也满足BR53对日常任务完整性的启动前检查。
-    enable_set = {"StartUp", "Infrast", "Recruit", "Mall", "Award"}
-    if enabled_tasks is None:
-        enabled_tasks = enable_set
-    else:
-        enabled_tasks = set(enabled_tasks)
-
-    # 必须在MAA进程启动前把任务清单写入配置。MAA启动后只读内存配置；
-    # 此时再改gui.new.json虽然文件正确，当前窗口仍会显示“未选择任务”。
-    # 若发现已有空闲窗口且配置发生变化，先关闭它让下一次启动真实重载。
-    try:
-        config_path = os.path.join(MAA_CONFIG, "gui.new.json")
-        with open(config_path, 'r', encoding='utf-8') as f:
-            cfg = json.load(f)
-        before = [(t.get("TaskType"), t.get("IsEnable")) for t in _task_queue(cfg)]
-        _set_enabled_tasks(cfg, enabled_tasks)
-        after = [(t.get("TaskType"), t.get("IsEnable")) for t in _task_queue(cfg)]
-        changed = before != after
-        if changed:
-            _atomic_write_json(config_path, cfg)
-            if _maa_process_exists() is True:
-                reload_maa_after_config_switch(
-                    f"TaskQueue切换为{','.join(sorted(enabled_tasks))}"
-                )
-            log(f"✅ MAA TaskQueue已落盘并等待重载: {','.join(sorted(enabled_tasks))}")
-        else:
-            log("✅ MAA TaskQueue配置正常")
-    except Exception as e:
-        log(f"❌ 配置MAA TaskQueue失败: {e}", "ERROR")
-        return False
-    
-    # 只接受真实 MAA.exe 拥有的窗口。Codex/WorkBuddy任务标题也可能包含
-    # “MAA”，仅按标题匹配会把其他应用的按钮当成 Link Start。
-    maa = _find_real_maa_window(ua)
-    
-    # 如果没找到, 启动MAA.exe并等待窗口出现
-    if not maa:
-        log("→ MAA未运行, 启动MAA.exe...")
-        try:
-            _launch_maa_for_background_control()
-        except Exception as e:
-            log(f"❌ MAA启动失败: {e}", "ERROR")
-            return False
-        # 等待窗口出现 (最多30s — MAA启动较慢)
-        for i in range(30):
-            wait(1)
-            maa = _find_real_maa_window(ua)
-            if maa:
-                break
-        if not maa:
-            log("❌ MAA窗口未出现(等30s)", "ERROR")
-            return False
-        log("✅ MAA窗口已出现")
-        wait(5)  # 等MAA UI完全加载
-
-    maa = _finalize_maa_update_before_control(ua, maa)
-    if not maa:
-        return False
-    
-    # 日常控制同样不得置顶或抢用户鼠标键盘。
-    wait(0.5)
-    
-    # 🔴 2026-07-07 修复: 切到TaskQueue标签 (之前是空循环, Link Start在TaskQueue页才找得到)
-    # MAA可能在Copilot页(跑完作业后停在Copilot), 必须切回TaskQueue才能找到Link Start
-    import uiautomation as _ua
-    def _find_tab(root, depth=0):
-        if depth > 5: return None
-        for c in root.GetChildren():
-            name = str(c.Name)
-            if c.ControlType == _ua.ControlType.TabItemControl and ('TaskQueue' in name or '一键' in name or '长草' in name):
-                return c
-            r = _find_tab(c, depth+1)
-            if r: return r
-        return None
-    _tab = None
-    for tab_attempt in range(10):
-        # 冷启动时窗口已出现但内容树可能仍为空；每轮重取窗口避免缓存节点失效。
-        try:
-            maa = _find_real_maa_window(ua) or maa
-            _tab = _find_tab(maa)
-        except Exception:
-            _tab = None
-        if _tab:
-            break
-        if tab_attempt < 9:
-            log(f"  TaskQueue页面尚未装载，刷新控件树 {tab_attempt + 1}/10", "WARN")
-            wait(2)
-    if _tab:
-        log("→ 切换到TaskQueue标签")
-        try:
-            _tab.GetSelectionItemPattern().Select()
-        except Exception:
-            try:
-                _tab.GetInvokePattern().Invoke()
-            except Exception as e:
-                log(f"❌ 无法在后台切换TaskQueue标签: {e}", "ERROR")
-                return False
-        wait(2)
-    else:
-        log("⚠️ 未找到TaskQueue标签, 尝试继续", "WARN")
-    
-    # 🔴 找Link Start按钮 (加重试3次, MAA UI加载需要时间, 2026-06-29修复)
-    # 🔴 2026-06-29关键修复1: MAA窗口可能在副屏(left为负), 旧过滤r.left>100会漏掉!
-    # 🔴 2026-06-29关键修复2: 有多个Link Start按钮(d=3主页/d=6其他页), 必须选最浅深度的!
-    #   Link Start按钮真实名称="Link Start!"(带感叹号)
-    # MAA启动阶段可能重启ADB server；启动前先确保当前端口真实在册。
-    if not _ensure_mumu_adb_connected():
-        log("❌ MAA启动前MuMu ADB未连接", "ERROR")
-        return False
-    link_btn = None
-    for find_attempt in range(10):
-        link_btn = None
-        best_depth = 99
-        def find_link(root, d=0):
-            nonlocal link_btn, best_depth
-            if d > 12 or d >= best_depth: return
-            for c in root.GetChildren():
-                if c.ControlTypeName == "ButtonControl":
-                    name = str(c.Name)
-                    if "Link" in name and "Start" in name:
-                        try:
-                            r = c.BoundingRectangle
-                            if not (r.left == 0 and r.top == 0 and r.right == 0 and r.bottom == 0):
-                                if d < best_depth:
-                                    link_btn = c
-                                    best_depth = d
-                        except: pass
-                find_link(c, d+1)
-        find_link(maa)
-        if link_btn:
-            try:
-                r = link_btn.BoundingRectangle
-                log(f"  [Link Start] 找到按钮 d={best_depth} rect=({r.left},{r.top},{r.right},{r.bottom})")
-            except: pass
-            break
-        if find_attempt < 9:
-            log(f"  Link Start未找到(第{find_attempt+1}次), 刷新MAA UI...")
-            wait(2)
-
-    if link_btn:
-        # 只允许后台Invoke；禁止Click/移动鼠标，避免干扰用户操作。
-        try:
-            # 必须在Invoke之前切日志边界。MAA可能在Invoke返回前就写入
-            # TaskChainStart；若事后才记行号，等待器会漏掉启动事件并误报90秒未启动。
-            global _LAST_MAA_RUN_START_LINE, _LAST_MAA_RUN_LOG
-            try:
-                with open(MAA_LOG, 'r', encoding='utf-8', errors='replace') as f:
-                    _LAST_MAA_RUN_START_LINE = sum(1 for _line in f)
-            except Exception:
-                _LAST_MAA_RUN_START_LINE = 0
-            _LAST_MAA_RUN_LOG = ""
-            link_btn.GetInvokePattern().Invoke()
-            log("  [Link Start] Invoke()成功")
-        except Exception as e:
-            log(f"❌ Link Start后台调用失败(未使用鼠标): {e}", "ERROR")
-            return False
-        log("✅ MAA日常任务链已启动")
-        # TaskQueue 的 Link Start 也会把 MAA 配置窗带到前台。与 Copilot
-        # 保持同一条显示契约：后台 Invoke 启动后把游戏画面还给用户观看，
-        # 不使用鼠标点击，也不干预已经运行的 MAA 队列。
-        wait(1)
-        _foreground_mumu_display()
-        return True
-
-    log("❌ Link Start按钮未找到(约30秒恢复后)", "ERROR")
-    return False
+    from maa_queue_submit_v2 import submit
+    return submit(sys.modules[__name__], enabled_tasks)
 
 def _taskchain_status(log_text, chain):
     """按该任务链最后一个终态判断结果；重试成功可以覆盖更早的失败。"""
@@ -8120,6 +7612,7 @@ def clear_stage(
     force_enter=False,
     initial_used_ops=None,
     training_stage=False,
+    strict_named_normal=False,
 ):
     """通关一个关卡 (含失败换作业重试, 最多max_attempts次)
     
@@ -8240,6 +7733,7 @@ def clear_stage(
             # 进度文件明确记录为未通关时，节点像素预检查只是弱证据。
             # force_enter 允许真正点开详情页取证，但不把战前空标志记成非完美首通。
             force_replay=(force_replay or force_enter or first_clear_marked),
+            **({"strict_named_normal": True} if strict_named_normal else {}),
         )
         # 使用临期药剂后游戏会回到章节地图；必须重新定位同一关详情页，
         # 不能沿用恢复弹窗前的“开始行动”坐标。此时尚未启动MAA，不计作业次数。
@@ -8249,7 +7743,10 @@ def clear_stage(
             log(f"  [临期药剂] 返回地图后重新定位{display_name} (第{potion_retries}次)")
             if not _force_to_chapter_map(ch):
                 return "navigation_failed"
-            enter_result = _find_and_enter_stage(ch, display_name, force_replay=True)
+            enter_result = _find_and_enter_stage(
+                ch, display_name, force_replay=True,
+                **({"strict_named_normal": True} if strict_named_normal else {}),
+            )
         if enter_result == "retry_stage":
             log("  ❌ 连续使用药剂后仍无法进入编队，暂停且不计作业次数", "ERROR")
             return "navigation_failed"
@@ -8296,6 +7793,9 @@ def clear_stage(
         # 🔴 2026-07-02 修复: 如果_find_and_enter_stage返回了新的关卡名(如11-1), 同步更新
         if isinstance(enter_result, str) and enter_result not in ("stamina", "story_cleared", "True", "False", ""):
             if enter_result != display_name:
+                if strict_named_normal:
+                    log("  ⛔ 点名入口拒绝替换关卡，未读取作业或开战", "ERROR")
+                    return "stage_not_found"
                 log(f"  ℹ️ 关卡名变更: {display_name} → {enter_result}")
                 display_name = enter_result
                 # 同步更新internal_name (11-2→tough_11-01, 11-1→tough_11-00)
@@ -8826,19 +8326,8 @@ def _force_to_chapter_map(ch):
         state = get_state()
         log(f"  [恢复] 当前状态={state} (第{i+1}次)")
         
-        if state == "chapter_map":
-            if _verify_target_chapter_map(ch, "chapter_identity"):
-                handle_popups()
-                log(f"  [恢复] 已确认位于第{ch}章地图")
-                return True
-            log(f"  [恢复] 当前章节不符或无法确认，重新导航到第{ch}章", "WARN")
-            if not goto_main_menu():
-                wait(2)
-                continue
-            return goto_chapter(ch)
-        
-        if state == "main_menu":
-            return goto_chapter(ch)
+        if state in ("chapter_map", "terminal_list", "act2_select", "chapter_overview", "main_menu"):
+            return goto_chapter(ch, from_chapter=state != "main_menu")
 
         if state == "sanity_restore":
             log("  [恢复] 理智恢复窗口仍覆盖地图，关闭窗口后再操作")
@@ -9388,6 +8877,47 @@ def _mainline_stage_detail_confirmed(detail_text, display_name):
     return bool(exact_target and detail_semantics)
 
 
+def _named_mainline_code(label):
+    import unicodedata
+    code = re.sub(r"\s+","",unicodedata.normalize("NFKC",label).upper()).removeprefix("OPERATION")
+    code = re.sub(r"[–—]","-",code)
+    return code if re.fullmatch(r"[HS]?\d{1,2}-\d{1,2}",code) else None
+
+
+def _named_mainline_detail_start(frame, items, display_name):
+    """Use MAA ClickedCorrectStage's heading area, not the background map."""
+    from navigation_text_v1 import crop_read, key
+    app = sys.modules[__name__]
+    heading_roi = (1267,108,1598,168)  # MAA 1280x720 ROI [845,72,220,40], scaled 1.5x
+    start_roi = (1350,800,1920,1080)
+
+    def inside(rows, roi):
+        l,t,r,b = roi
+        return [(label,x,y) for label,x,y in rows if l<=x<=r and t<=y<=b]
+
+    def codes(rows):
+        return {code for label,_,_ in inside(rows,heading_roi) if (code:=_named_mainline_code(label))}
+
+    identities = codes(items)
+    if not identities:
+        identities = codes(crop_read(app,frame,heading_roi,scale=3))
+    if identities != {display_name}:
+        return ("different" if identities else "unread"),None
+
+    buttons = inside(items,start_roi)
+    def starts(rows):
+        return {(round(x),round(y)) for label,x,y in rows if key(label)==key("开始行动")}
+    if any(key(label)==key("开始突袭") for label,x,y in buttons):
+        return "different",None
+    current = starts(buttons)
+    if not current:
+        buttons = inside(crop_read(app,frame,start_roi),start_roi)
+        if any(key(label)==key("开始突袭") for label,x,y in buttons):
+            return "different",None
+        current = starts(buttons)
+    return "target",next(iter(current)) if len(current)==1 else None
+
+
 def _story_node_map_marker_cleared(image_path, display_name, items=None):
     """Return whether a story node has the cyan completed badge on the map.
 
@@ -9713,6 +9243,7 @@ def _find_and_enter_stage(
     chapter17_phase="risk",
     chapter17_job_path=None,
     chapter17_sandbox_choices=None,
+    strict_named_normal=False,
 ):
     """从章节地图: 找关卡→选难度→进编队 (完整流程, 每次attempt都调用)"""
     handle_popups()
@@ -9723,7 +9254,7 @@ def _find_and_enter_stage(
     # 🔴 2026-07-01 修复: 章节地图左下角有难度选择器("标准实战环境"),
     # 必须先切换为"困难"/"磨难", 再点击关卡. 否则点击的是标准难度的关卡.
     p_map = shot("map_difficulty")
-    txt_map = ocr_text(p_map)
+    txt_map = "" if strict_named_normal else ocr_text(p_map)
     if not is_training_stage and ("标准实战环境" in txt_map or "实战环境" in txt_map):
         log("  [难度] 检测到标准实战环境, 切换为困难/磨难")
         # 点击左下角难度选择器 (大约在(200, 950)附近)
@@ -9759,9 +9290,15 @@ def _find_and_enter_stage(
     # 🔴 2026-07-08 修复: display_name含难度后缀如"12-4(磨难)", 但地图OCR只有"12-4"
     # 剥离难度后缀用于地图搜索
     map_search = re.sub(r'\([^)]*\)', '', display_name).strip()  # "12-4(磨难)" → "12-4"
-    p = shot("map")
+    def find_target(rows):
+        if not strict_named_normal:
+            return _find_stage_node_text(rows,map_search)
+        points = {(x,y) for label,x,y in rows if _named_mainline_code(label)==map_search}
+        return next(iter(points)) if len(points)==1 else None
+
+    p = p_map if strict_named_normal else shot("map")
     items = ocr(p)
-    pos = _find_stage_node_text(items, map_search)
+    pos = find_target(items)
     if not pos:
         # 🔴 2026-07-03 修复: 关卡可能在右侧很远(如11-7在11-6右侧), 需要多次滑动
         # 之前只滑动一次, 11-6通关后地图视口在左侧(11-1~11-5), 11-7需要多次向右滑
@@ -9772,7 +9309,8 @@ def _find_and_enter_stage(
             swipe(1500, 500, 300, 500, 1200)  # 加大滑动距离: 1200px
             wait(2)
             p = shot(f"map_right_{i}")
-            pos = _find_stage_node_text(ocr(p), map_search)
+            items = ocr(p)
+            pos = find_target(items)
             if pos:
                 log(f"  [找关卡] 向右滑动{i+1}次后找到{display_name}")
                 found = True
@@ -9783,7 +9321,8 @@ def _find_and_enter_stage(
                 swipe(960, 800, 960, 300, 1200)
                 wait(2)
                 p = shot(f"map_down_{i}")
-                pos = _find_stage_node_text(ocr(p), map_search)
+                items = ocr(p)
+                pos = find_target(items)
                 if pos:
                     log(f"  [找关卡] 向下滑动{i+1}次后找到{display_name}")
                     found = True
@@ -9796,7 +9335,8 @@ def _find_and_enter_stage(
                 swipe(350, 500, 1150, 500, 900)
                 wait(2)
                 p = shot(f"map_left_{i}")
-                pos = _find_stage_node_text(ocr(p), map_search)
+                items = ocr(p)
+                pos = find_target(items)
                 if pos:
                     log(f"  [找关卡] 向左滑动{i+1}次后找到{display_name}")
                     found = True
@@ -9805,7 +9345,7 @@ def _find_and_enter_stage(
     # 🔴 2026-07-02 修复: 新章节第一关可能显示为"11-1"而非"11-2"
     # 进度文件中current=11-2, 但游戏地图上第一关是11-1
     # 如果找不到11-2, 尝试找11-1 (章节第一关编号从1开始)
-    if not pos and display_name.endswith("-2"):
+    if not pos and not strict_named_normal and display_name.endswith("-2"):
         first_stage = display_name[:-1] + "1"  # 11-2 → 11-1
         pos = _find_stage_node_text(items, first_stage)
         if not pos:
@@ -9915,6 +9455,26 @@ def _find_and_enter_stage(
     except Exception as e:
         log(f"  [预检查] 六芒星检测异常: {e}", "WARN")
     
+    if strict_named_normal:
+        tap(*pos)
+        for attempt in range(2):
+            wait(.8)
+            p = shot(f"named_mainline_detail_{attempt}")
+            observed = ocr(p)
+            identity,start = _named_mainline_detail_start(p,observed,display_name)
+            if identity == "different":
+                break
+            if start:
+                _RUN_SUMMARY.setdefault("mainline",{})["selected_detail"] = {
+                    "stage": display_name, "layer": "normal", "screenshot": str(p),
+                    "start_control": list(start),
+                }
+                result = _enter_formation(ch,display_name,verified_start=start)
+                return display_name if result is True else result
+        return _event_page_attention("mainline_target_detail_unverified",display_name,
+                                     observations=[{"screenshot": p,
+                                                    "ocr": " ".join(s for s,x,y in observed)}])
+
     if ch in DETAIL_BADGE_CHAPTERS:
         p, t, detail_confirmed = _open_late_chapter_stage_detail(
             pos, display_name, screenshot_prefix="detail",
@@ -10182,17 +9742,16 @@ def _open_restore_and_consume_expiring_potion_after_zero_fight(display_name, ima
     return result if result in ("retry_stage", "stamina") else False
 
 
-def _enter_formation(ch, display_name, allow_expiring_potion=True):
+def _enter_formation(ch, display_name, allow_expiring_potion=True, *, verified_start=None):
     """从关卡详情页进入编队界面
     
     返回: True=成功进编队, False=失败, "stamina"=理智不足,
     "retry_stage"=使用药剂后已回地图，调用者必须重新定位当前关卡
     """
-    p_detail = shot("before_start")
-    items_detail = ocr(p_detail)
+    items_detail = ocr(shot("before_start")) if verified_start is None else ()
     # “附加条件”说明可能含“敌人提前开始行动”，只能接受右下角操作按钮区域。
-    start_label = ""
-    start_pos = None
+    start_label = "开始行动" if verified_start else ""
+    start_pos = verified_start
     for text, x, y in items_detail:
         compact = re.sub(r"\s+", "", str(text))
         label = next((name for name in ("开始行动", "开始突袭") if name in compact), "")
@@ -10636,53 +10195,12 @@ def _read_terminal_annihilation_weekly_progress():
     try:
         path = shot("annihilation_weekly_precheck")
         items = ocr(path)
-        # 1920x1080终端实机：剿灭合成玉卡位于右侧TO-DO LIST上半区。
-        # 限定ROI并同时要求“合成玉”语义，避免把其他任务计数误当周上限。
-        roi_text = " ".join(
-            str(text) for text, x, y in items
-            if 1380 <= x <= 1910 and 100 <= y <= 360
-        )
-        if "合成玉" in roi_text:
-            matches = re.findall(r"(?<!\d)(\d{1,4})\s*/\s*(1800)(?!\d)", roi_text)
-            if matches:
-                earned, maximum = map(int, matches[-1])
-                log(f"✅ 终端剿灭卡直接读数: 合成玉{earned}/{maximum}")
-                return earned, maximum
-            log(f"⚠️ 终端剿灭卡未读到周进度数字: {roi_text[:120]}", "WARN")
-        else:
-            log(
-                "ℹ️ 终端首页没有剿灭周任务卡，按玩家路径进入剿灭页面复核"
-            )
-
-        tap(*POS_TERMINAL_ROUTINE)
-        wait(5)
-        for attempt in range(3):
-            page = shot(f"annihilation_weekly_page_{attempt + 1}")
-            page_items = ocr(page)
-            page_text = " ".join(str(text) for text, _, _ in page_items)
-            # OCR偶尔把数字0识别为字母O；只在周上限固定为1800的局部表达中
-            # 做窄范围兼容，避免污染其他页面数字。
-            normalized = re.sub(r"(?<=\d)[oO](?=\d)", "0", page_text)
-            normalized = re.sub(r"(?<=/)[oO](?=\d)", "0", normalized)
-            matches = re.findall(
-                r"(?<!\d)(\d{1,4})\s*/\s*(1800)(?!\d)", normalized
-            )
-            page_semantics = any(
-                marker in page_text
-                for marker in ("剿灭委托", "每周报酬", "作战进度", "委托剩余", "合成玉")
-            )
-            if page_semantics and matches:
-                earned, maximum = map(int, matches[-1])
-                log(f"✅ 常态事务直接读数: 合成玉{earned}/{maximum}")
-                return earned, maximum
-            if attempt < 2:
-                wait(3)
-
-        log(
-            f"⚠️ 已进入常态事务但未读到剿灭周进度: {page_text[:160]}",
-            "WARN",
-        )
-        return None
+        from terminal_affairs_v1 import weekly_value,affair_progress
+        value=weekly_value(items,card=True)
+        if value is not None and value[1]==1800:return value
+        # Nonstandard cap or an absent/unclear card: confirm the displayed pair in the actual weekly page.
+        import sys
+        return affair_progress(sys.modules[__name__],path,items)
     finally:
         if not goto_main_menu():
             log("⚠️ 剿灭周进度预检后未能确认回到主界面", "WARN")
@@ -10691,8 +10209,9 @@ def _read_terminal_annihilation_weekly_progress():
 def annihilation_due(now=None):
     """新的一周或本周未被直接证据确认完成时，完整流程都优先尝试剿灭。"""
     key = _annihilation_week_key(now)
-    record = _load_annihilation_progress().get("weeks", {}).get(key, {})
-    return record.get("status") != "completed"
+    from terminal_affairs_v1 import verified_week
+    weeks = _load_annihilation_progress().get("weeks", {})
+    return not verified_week(weeks.get(key) if isinstance(weeks,dict) else None)
 
 
 def mode_annihilation(force=False, times=None):
@@ -19067,6 +18586,25 @@ def _internal_stage_name(ch, display_name):
     return clean
 
 
+def _official_named_normal_stage_id(display_name):
+    """Do not infer stageId from the visual stage number or from high chapter math."""
+    from pathlib import Path
+    clean = str(display_name or "").strip()
+    if not re.fullmatch(r"S?[1-9]-[1-9]\d?",clean):
+        return None
+    try:
+        table = json.loads((Path(_maa_install_root())/'resource/stages.json').read_text('utf-8-sig'))
+    except (OSError,ValueError,TypeError):
+        return None
+    if not isinstance(table,list):
+        return None
+    expected_prefix = 'sub_' if clean.startswith('S') else 'main_'
+    values = {r['stageId'] for r in table if isinstance(r,dict) and r.get('code')==clean
+              and type(r.get('apCost')) is int and r['apCost']>0 and isinstance(r.get('stageId'),str) and
+              re.fullmatch(re.escape(expected_prefix)+r'\d{2}-\d{2}',r['stageId'])}
+    return next(iter(values)) if len(values)==1 else None
+
+
 def _mainline_sanity_cost(ch, display_name):
     """返回本次主线战斗的真实理智成本；H关固定以详情页显示的10计。"""
     clean = re.sub(r'\([^)]*\)', '', str(display_name or "")).strip().upper()
@@ -19400,6 +18938,7 @@ def mode_mainline(
     target_stage=None,
     target_max_attempts=5,
     target_excluded_jobs=None,
+    strict_named_normal=False,
 ):
     """主线推进: 从当前进度开始
     
@@ -19445,16 +18984,22 @@ def mode_mainline(
             "targeted": True,
         }
         target_max_attempts = min(int(target_max_attempts or 5), 5)
-        if not _force_to_chapter_map(target_chapter):
-            _set_mainline_run_status("navigation_failed", f"无法进入第{target_chapter}章地图")
+        stage_id = (_official_named_normal_stage_id(target_stage) if strict_named_normal else
+                    _internal_stage_name(target_chapter,target_stage))
+        if not stage_id:
+            _set_mainline_run_status("blocked",f"MAA 关卡表未核到唯一普通关 {target_stage}，不导航或提交作业")
             return False
+        _RUN_SUMMARY["mainline"]["stage_id"] = stage_id
+        # clear_stage owns both the map arrival and the stage selector. Do not
+        # navigate here and then re-read the same map before the first selection.
         result = clear_stage(
             target_chapter,
             target_stage,
-            _internal_stage_name(target_chapter, target_stage),
+            stage_id,
             max_attempts=target_max_attempts,
             force_replay=True,
             initial_used_ops=target_excluded_jobs,
+            strict_named_normal=strict_named_normal,
         )
         if result is True:
             _set_mainline_run_status("completed", f"点名补关{target_stage}已完美")
@@ -21076,7 +20621,8 @@ def notify_completion(report=None, final=False):
         )
         with open(popup_pid_path, "w", encoding="ascii") as f:
             f.write(str(popup_proc.pid))
-        wait(0.8)
+        from visible_window_v1 import wait_visible
+        shown = wait_visible(popup_proc, title)
         if popup_proc.poll() is not None:
             error_detail = ""
             if os.path.exists(popup_error_path):
@@ -21087,7 +20633,7 @@ def notify_completion(report=None, final=False):
             raise RuntimeError(
                 f"结果弹窗子进程提前退出(code={popup_proc.returncode}) {error_detail}"
             )
-        log("  [通知] 已确认结果弹窗子进程存活 (报告见 outputs/daily_report_*.md)")
+        log("本轮结果窗口已显示" if shown else "未核实本轮结果窗可见；日报已保留，不重复弹窗", "INFO" if shown else "WARN")
     except Exception as e:
         _NOTIFY_SENT.sent = False
         log(f"  [通知] MessageBox失败: {e}", "WARN")
@@ -22915,25 +22461,27 @@ def detect_mumu_adb_port():
             subprocess.run([ADB, "connect", DEVICE],
                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
             # 🔴 同步更新MAA gui.json连接地址 (2026-06-29: MAA用固定端口, MuMu端口变化时连不上)
-            try:
-                # MAA v6.14.1 的连接信息仍保存在gui.json；gui.new.json只保存TaskQueue。
-                gui_json_path = os.path.join(MAA_CONFIG, "gui.json")
-                with open(gui_json_path, 'r', encoding='utf-8') as f:
-                    gcfg = json.load(f)
-                cur_addr = gcfg["Configurations"]["Default"].get("Connect.Address", "")
-                if cur_addr != DEVICE:
-                    gcfg["Configurations"]["Default"]["Connect.Address"] = DEVICE
-                    _atomic_write_json(gui_json_path, gcfg)
-                    log(f"  [MAA] 连接地址已同步: {cur_addr} → {DEVICE}")
-            except Exception as e:
-                log(f"  ⚠️ 同步MAA连接地址失败: {e}", "WARN")
+            # Legacy gui.json is optional. Never fabricate it for a current MAA workspace.
+            gui_json_path = os.path.join(MAA_CONFIG, "gui.json")
+            if os.path.isfile(gui_json_path):
+                try:
+                    with open(gui_json_path, 'r', encoding='utf-8-sig') as f:
+                        gcfg = json.load(f)
+                    cur_addr = gcfg["Configurations"]["Default"].get("Connect.Address", "")
+                    if cur_addr != DEVICE:
+                        gcfg["Configurations"]["Default"]["Connect.Address"] = DEVICE
+                        _atomic_write_json(gui_json_path, gcfg)
+                        log(f"  [MAA] 连接地址已同步: {cur_addr} → {DEVICE}")
+                except Exception as e:
+                    log(f"  ⚠️ 同步MAA连接地址失败: {e}", "WARN")
 
             # MAA 6.17实际使用gui.new.json的Gui.ConnectSettings；不同步时仍会
             # 用旧16384/实例0连接升级后的MuMu，导致Link Start后反复连接失败。
             try:
                 new_gui_path = os.path.join(MAA_CONFIG, "gui.new.json")
-                with open(new_gui_path, 'r', encoding='utf-8') as f:
+                with open(new_gui_path, 'r', encoding='utf-8-sig') as f:
                     ngcfg = json.load(f)
+                original_connect = json.dumps(ngcfg)
                 vm_index = int(_resolve_mumu_vm_index(strict=True))
                 # MAA 6.17同时保存全局界面连接和当前档案连接。只改外层会让
                 # Default档案里的旧地址继续传给MaaCore，导致Link Start失败。
@@ -22955,8 +22503,9 @@ def detect_mumu_adb_port():
                     mumu_extra["IsEnabled"] = True
                     mumu_extra["EmulatorPath"] = os.path.dirname(os.path.dirname(MUMU_CLI))
                     mumu_extra["InstanceIndex"] = vm_index
-                _atomic_write_json(new_gui_path, ngcfg)
-                log(f"  [MAA] 新版连接配置已同步(外层+Default档案): {DEVICE}, 实例={vm_index}")
+                if json.dumps(ngcfg) != original_connect:
+                    _atomic_write_json(new_gui_path, ngcfg)
+                    log(f"  [MAA] 新版连接配置已同步(外层+Default档案): {DEVICE}, 实例={vm_index}")
             except Exception as e:
                 log(f"  ⚠️ 同步MAA新版连接配置失败: {e}", "WARN")
             return True

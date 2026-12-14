@@ -35,8 +35,8 @@ def resolved(folder,info):
 
 def read_stock(rows,names):
     """Use the quantity and price on the *same* card, not a digit anywhere in the list."""
-    from event_toolbox_gui_v1 import label_hits
-    balance=[int(t) for t,x,y in rows if x>1600 and y<145 and re.fullmatch(r'\d{1,8}',t)]
+    from event_toolbox_gui_v1 import label_hits,corner_balances
+    balance=corner_balances(rows)
     if len(balance)!=1:return None
     items={}
     for name in names:

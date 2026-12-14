@@ -33,8 +33,8 @@ def require_desktop_identity(probe=None):
     result = (probe or execution_identity)()
     if result["restricted_token"]:
         raise RuntimeError("execution_identity_restricted: 当前执行命令使用Windows受限令牌；"
-                           "本机已实证进程查询拒绝与MuMu -503。请由用户在执行对话权限设置中"
-                           "选择允许桌面运行的配置后重试；脚本不会修改或绕过沙箱。")
+                           "请确认当前 AI 能在运行游戏的 Windows 电脑上执行本机命令；"
+                           "权限不足时只报告缺项，不改权限、不绕过沙箱。")
     return result
 
 

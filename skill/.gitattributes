@@ -1,0 +1,4 @@
+# The manifest hashes the distributed bytes, including existing line endings.
+runtime/** -text
+*.md text eol=lf
+*.png binary

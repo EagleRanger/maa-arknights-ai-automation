@@ -4,7 +4,7 @@ MAA内置OCR与本脚本的PP-OCRv6-small独立。新版直连入口不需要 `r
 
 | 环境 | 要求 |
 | --- | --- |
-| 主Python | `Pillow`、`opencv-python`、`uiautomation`；完整包现有依赖按实际清单安装 |
+| 主 Python | 按[主环境依赖](receiver-integration.md)及预检缺项安装，不把 OCR 依赖装进同一环境 |
 | 独立OCR环境 | 当前配置为 `rapidocr==3.10.0`、`onnxruntime==1.31.0` |
 | 模型文件 | 配置中的v6-small检测、识别权重，以及方向分类权重；按原URL／SHA校验，不另下旧V3模型 |
 

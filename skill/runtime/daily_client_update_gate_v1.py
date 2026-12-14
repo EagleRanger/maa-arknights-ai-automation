@@ -26,7 +26,8 @@ def boundary(app):
             if active and update_required(items):
                 app._RUN_SUMMARY['client_update'] = dict(
                     status='required', screenshot=str(path),
-                    package='com.hypergryph.arknights.bilibili',
+                    package=getattr(app, 'PKG', None),
+                    next='在绑定的 MuMu 桌面对已安装游戏选更新，保留数据；B 服可用 tools/install_bili_client_update_v1.py。同渠道新版读回后再续当前任务。',
                     message='当前客户端版本已过时，请下载最新客户端',
                     game_actions=0, automatic_uninstall=False)
                 raise StartupUnverified('client_update_required')

@@ -25,7 +25,7 @@ def collect(app,claim_tasks=False):
     row['version']='v2_explicit_collect_verbs'
     row['clicked_actions']=[s['actions'][0] for s in row.get('steps',[]) if s.get('actions')]
     final=(row.get('steps') or [{}])[-1]
-    row['remaining_non_one_click_notices']=list(dict.fromkeys(str(t) for t,x,y in final.get('items',[]) if y>900 and any(v in str(t) for v in ('疲劳','线索'))))
+    row['remaining_non_one_click_notices']=list(dict.fromkeys(str(t) for t,x,y in final.get('items',[]) if y>900 and any(v in str(t) for v in ('疲劳','休整','线索'))))
     if not row.get('complete'):
         prior=deepcopy(app._RUN_SUMMARY.get('flow_control'))
         row['previous_flow_control']=prior

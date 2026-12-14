@@ -165,7 +165,11 @@ class RuntimePort:
         else:
             # The weekly card disappears at the cap. Reuse the established
             # routine-tab path, then require an observed entry, not coordinates.
-            self.app.tap(*self.app.POS_TERMINAL_ROUTINE)
+            from terminal_affairs_v1 import routine_tab
+            point = routine_tab(path, items)
+            if point is None:
+                return dict(status='unknown', reason='routine_tab_unverified', evidence=path)
+            self.app.tap(*point)
             self.app.wait(2)
         for index in range(4):
             path, items = self.frame('detail_' + str(index))

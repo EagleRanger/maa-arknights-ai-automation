@@ -11,12 +11,9 @@ import json
 from .core import Dispatcher, Module, Result, Step
 
 
-OPERATIONS = frozenset({
-    'weekly.annihilation', 'activity.stage', 'activity.farm', 'activity.rewards',
-    'mainline.stage', 'resource.farm', 'periodic.sss', 'base.prepare',
-    'base.rooms', 'base.drones', 'daily.final', 'long.roguelike',
-    'long.reclamation', 'observe', 'hold', 'preserve', 'daily.exit_tail',
-})
+from .operations import BY_NAME
+
+OPERATIONS = frozenset(BY_NAME) | {'hold', 'preserve'}
 
 
 def timestamp(value):

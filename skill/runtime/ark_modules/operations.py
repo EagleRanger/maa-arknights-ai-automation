@@ -27,7 +27,7 @@ CATALOGUE = (
               ('_configure_new_event_farm_from_live_inventory', 'mode_event', '_capture_stamina_observation'), ('mode_event',)),
     Operation('resource.farm', 'farming', 'resource',
               ('mode_resource', '_capture_stamina_observation'), ('mode_resource',)),
-    Operation('mainline.stage', 'mainline', 'mainline', ('mode_mainline',), ('mode_mainline',)),
+    Operation('mainline.stage', 'mainline', 'mainline', ('mode_mainline','_stage_chapter','verify_stage_cleared'), ('mode_mainline',)),
     Operation('periodic.sss', 'periodic', 'sss', ('mode_security',), ('mode_security',)),
     Operation('base.prepare', 'base', 'prepare_base', ('prepare_dynamic_333_base',)),
     Operation('base.rooms', 'base', 'rooms'),

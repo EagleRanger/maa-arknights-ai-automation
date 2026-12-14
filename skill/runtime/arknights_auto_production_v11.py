@@ -10363,7 +10363,12 @@ def _read_terminal_annihilation_weekly_progress():
                 "ℹ️ 终端首页没有剿灭周任务卡，按玩家路径进入剿灭页面复核"
             )
 
-        tap(*POS_TERMINAL_ROUTINE)
+        from terminal_affairs_v1 import routine_tab
+        point = routine_tab(path, items)
+        if point is None:
+            log("未定位常态事务，周进度未知；不按旧坐标点击", "WARN")
+            return None
+        tap(*point)
         wait(5)
         for attempt in range(3):
             page = shot(f"annihilation_weekly_page_{attempt + 1}")

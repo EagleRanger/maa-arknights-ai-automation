@@ -51,8 +51,8 @@ def brief(output, run_id, state, alive=process_alive):
         evidence=((coop.get('failure') or {}).get('observation') or {}).get('evidence', []),
         delivery_status=event.get('delivery_status'), cleanup_finished=state.get('cleanup_finished'),
         next_action='report_terminal_only' if closed else (
-            'send_native_feedback_now' if state.get('status') == 'waiting_for_ai' and running is True
-            else 'verify_host_then_send'), response_path=str(output / 'ai_response.json'))
+            'review_current_scene' if state.get('status') == 'waiting_for_ai' and running is True
+            else 'wait' if running is True else 'reconcile_only'), response_path=str(output / 'ai_response.json'))
 
 
 def main():

@@ -140,7 +140,7 @@ def install(runtime):
                 "stamina_diversion_forbidden": True,
             })
             runtime._block_stamina_flow(
-                "当前活动无唯一受支持MAA路线；已交项目研究，本轮不把活动理智转投其他关卡",
+                "当前活动无唯一受支持的 MAA 路线；核对本机活动资源，不擅自改刷其他关卡",
                 source="event_route_research_required",
             )
             _publish_attention(
@@ -153,7 +153,7 @@ def install(runtime):
         if state.get("status") == "event_priority_preserved":
             state.update(status="route_research_required", stamina_diversion_forbidden=True)
             runtime._block_stamina_flow(
-                "活动作业或导航能力未形成唯一路线；已交项目研究",
+                "活动作业或导航未核实；仅保留待核项，未自动转交",
                 source="event_route_research_required",
             )
             _publish_attention(

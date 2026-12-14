@@ -106,6 +106,46 @@ class PublicEntryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '不丢弃'):
                 goals.compile_goal('stronghold', params)
 
+    def test_describe_routes_player_words_without_config_or_game(self):
+        with patch.object(ark,'emit') as emit, patch.object(ark,'run_task') as run, patch.object(setup,'configured') as cfg:
+            for words,target in [('搬活动商店','activity-store'),('专精续训','training'),('查专精队列','training-status'),('ＲＯＧＵＥＬＩＫＥ','roguelike'),
+                                 ('活动领奖','activity-rewards'),('module-queue','module')]:
+                self.assertEqual(ark.main(['describe',words]),0)
+                row=emit.call_args.args[0]
+                self.assertEqual(row['id'],target)
+                if target in ('activity-store','training-status'):
+                    self.assertFalse(row['callable'])
+                    self.assertIsNone(row['command'])
+            self.assertEqual(ark.main(['describe','搬商店再跑日常']),2)
+            self.assertEqual(emit.call_args.args[0]['status'],'no_exact_goal')
+            with self.assertRaises(SystemExit):
+                ark.main(['run','activity-store'])
+            with self.assertRaises(SystemExit):
+                ark.main(['run','training-status'])
+            run.assert_not_called()
+            cfg.assert_not_called()
+        self.assertEqual(goals.compile_goal('activity-rewards',{}),('goal.activity_rewards',{}))
+        with self.assertRaisesRegex(ValueError,'不擅自换主题'):
+            goals.compile_goal('roguelike',{'theme':'BlackFlow','mode':'experience'})
+
+    def test_manual_exists_for_every_goal_and_planned_routes_cannot_run(self):
+        rows={r['id']:r for r in goals.describe()}
+        for row in rows.values():
+            self.assertTrue((ROOT.parent/row['manual']).is_file())
+            self.assertIn(row['phase'],{'verified','testing','planned'})
+        self.assertEqual(rows['daily']['phase'],'verified')
+        self.assertEqual(rows['training']['phase'],'testing')
+        self.assertTrue(rows['training']['command'])
+        self.assertEqual({r['phase'] for r in rows['blackflow']['parts']},{'verified','testing','planned'})
+        deferred=rows[goals.resolve_name('黑流旧档续打')]
+        self.assertEqual(deferred['phase'],'planned')
+        self.assertFalse(deferred['callable'])
+        self.assertIsNone(deferred['command'])
+        self.assertNotIn('blackflow-resume',goals.EXECUTABLE_CHOICES)
+        self.assertNotIn('blackflow-resume',{r['id'] for r in goals.menu()})
+        with self.assertRaises(ValueError):
+            goals.compile_goal('blackflow-resume',{})
+
     def test_base_scope_reuses_verified_adapter_and_restores_only_its_hooks(self):
         from contextlib import nullcontext
         import daily_base_333_verified_execution_v1 as verified
@@ -260,11 +300,15 @@ class PublicEntryTests(unittest.TestCase):
                         raise RuntimeError('test end after retained failed collection')
                 with patch('ark_host.environment.EnvironmentOwner', Owner), \
                      patch('receiver_operations_v1.Session', Session), patch.object(ark, 'check_task'), \
-                     patch('operator_optional_inspection_v1.frame', return_value={'screenshot': 'synthetic-frame'}), \
-                     patch('builtins.print'):
+                     patch('operator_optional_inspection_v1.frame', return_value={'screenshot': 'synthetic-frame'}) as frame, \
+                     patch('builtins.print') as console:
                     if collect_ok:
                         self.assertEqual(host.serve(app, [dict(key='requested', task='roguelike.rewards',
                             inputs={'theme': 'Sami'})], out, dict(account_key='own', game_package='own.game'), sleep=sleep), 0)
+                        self.assertEqual(frame.call_count,1)  # UID home; no extra return screenshot
+                        signals=[str(c.args[0]) for c in console.call_args_list if c.args and str(c.args[0]).startswith('ARK_MODULE_RETURN')]
+                        self.assertEqual(len(signals),2)
+                        self.assertTrue(all('synthetic-frame' not in s and '"results":' not in s for s in signals))
                     else:
                         with self.assertRaisesRegex(RuntimeError, 'test end'):
                             host.serve(app, [dict(key='requested', task='roguelike.rewards', inputs={'theme': 'Sami'})],
@@ -316,6 +360,13 @@ class PublicEntryTests(unittest.TestCase):
         self.assertEqual(result.data['result']['times'], 3)
         self.assertNotEqual(result.status, 'succeeded')
 
+    def test_ordinary_goals_bind_to_the_shared_domain_workers(self):
+        from receiver_operations_v1 import binding
+        from ark_modules.operations import BY_NAME
+        for task in ('weekly.annihilation','activity.rewards','mainline.stage','activity.farm','periodic.sss','observe'):
+            with self.subTest(task=task):
+                self.assertIs(binding(task)[1],BY_NAME[task].bind())
+
     def test_tl_empty_reward_is_verified_not_new_claim(self):
         from receiver_operations_v1 import binding
         _, call = binding('activity.rewards')
@@ -333,11 +384,14 @@ class PublicEntryTests(unittest.TestCase):
         good = Result('succeeded', 'collection', ('current.png',))
         worker = SimpleNamespace(collect=lambda *a: good, available=lambda: True,
             run=lambda: (_ for _ in ()).throw(AssertionError('broad exit-tail forbidden')))
-        session = SimpleNamespace(app=object(), output=Path('unused'), sequence=1,
+        from ark_modules.orchestration import Context
+        tmp=TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        ctx=Context('r','flow','rev','2026-12-02T12:00:00+08:00','2026-12-02T13:00:00+08:00','owner')
+        session = SimpleNamespace(app=object(), output=Path(tmp.name), sequence=1,
                                   owns_control=lambda x: True, now=lambda: None)
         with patch('ark_modules.exit_tail.ExitTail', return_value=worker), \
              patch('daily_base_notifications_v3.collect', return_value={'complete': True}):
-            result = call(session, {}, None, {}, 'daily.collect')
+            result = call(session, {}, ctx, {}, 'daily.collect')
         self.assertEqual(result.status, 'succeeded')
         self.assertFalse(result.data['drone_spent'])
 
@@ -347,6 +401,7 @@ class PublicEntryTests(unittest.TestCase):
             self.assertEqual(ark.main(['list']), 0)
             for task in goals.BY_GOAL:
                 self.assertEqual(ark.main(['describe', task]), 0)
+            for task in goals.EXECUTABLE_CHOICES:
                 self.assertEqual(ark.main(['template', task]), 0)
 
     def test_public_menu_is_human_goals_not_mechanical_steps(self):

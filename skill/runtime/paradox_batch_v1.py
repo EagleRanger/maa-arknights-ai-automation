@@ -123,15 +123,15 @@ def owned_targets(root,maps,box):
         if not row['own']:continue
         char=chars.get(row.get('id')) or {}
         name=row.get('name') or char.get('name')
-        if (not name or (char.get('name') and char['name']!=name)
-                or not any(v.get('name')==name for v in chars.values())):
+        if (not name or not re.fullmatch(r'char_\d+_\w+',str(row.get('id','')))
+                or char.get('name')!=name):
             issues.append('owned_operator_identity_unverified');continue
         if name in names:continue
         names.add(name)
         stages=[t for t in maps.values() if t['operator']==name]
         if not stages:continue  # No Paradox map in this installed resource catalogue.
-        professions={v.get('profession') for v in chars.values() if v.get('name')==name}
-        role=ROLES.get(next(iter(professions))) if len(professions)==1 else None
+        # Box already binds the playable char ID. A same-named trap is not a second role.
+        role=ROLES.get(char.get('profession'))
         if len(stages)!=1 or not role:
             issues.append('owned_stage_or_role_ambiguous:'+name);continue
         targets.append(dict(target=stages[0],role=role))
@@ -149,11 +149,16 @@ def return_aliases(app,maps):
     try:
         chars=json.loads((Path(app._maa_install_root())/'resource/battle_data.json').read_text('utf-8-sig'))['chars']
     except (AttributeError,OSError,ValueError,KeyError):return aliases
-    aliases['__operator_names__']={single.compact(row['name']) for row in chars.values() if row.get('name')}
-    for stage,target in maps.items():
-        for row in chars.values():
-            if row.get('name')==target['operator'] and isinstance(row.get('name_en'),str) and row['name_en'].strip():
-                aliases[stage].add(single.compact(row['name_en']).casefold())
+    playable=[v for k,v in chars.items() if re.fullmatch(r'char_\d+_\w+',k) and v.get('name')]
+    aliases['__operator_names__']={single.compact(v['name']) for v in playable}
+    english={}
+    for v in playable:
+        label=single.compact(v.get('name_en') or '').casefold()
+        if label:english.setdefault(label,set()).add(v['name'])
+    by_name={}
+    for en,names in english.items():
+        if len(names)==1:by_name.setdefault(next(iter(names)),set()).add(en)
+    for stage,target in maps.items():aliases[stage].update(by_name.get(target['operator'],()))
     return aliases
 
 
@@ -243,7 +248,9 @@ def inspect_target(app,target,role,out,boundary):
     if loc.get('status')!='operator_page_located':return dict(state='locator_unverified',evidence=proof)
     frame=app.shot('paradox_batch_profile');proof.append(str(frame));rows=app.ocr(frame)
     # Bind the actual profile before clicking native information/paradox tabs.
-    if single.detail_target(rows,{target['stage']:target})!=target:
+    exact_map={target['stage']:target}
+    if (single.detail_target(rows,exact_map)!=target and
+            profile_target(rows,exact_map,return_aliases(app,exact_map))!=target):
         return dict(state='profile_identity_unverified',evidence=proof)
     native=_submit(app,'Custom',dict(task_names=['OperParadoxBegin']),
                    'paradox_inspect',out/'open_detail',timeout=min(45,boundary.remaining()))
@@ -269,7 +276,7 @@ def return_to_roster(app,maps,*,expected=None,excluded=(),rows=None):
     if rows is None:
         frame=app.shot('paradox_batch_dispatch_scene');rows=app.ocr(frame);proof.append(str(frame))
     for _ in range(4):
-        if is_home(rows) or single.sorted_roster(rows):break
+        if is_home(rows) or single.sorted_roster(rows) or single.custom_sort_entry(rows):break
         learn_archive_alias(rows,maps,aliases)
         target=single.detail_target(rows,maps);archived=archive_target(rows,maps,aliases);profile=profile_target(rows,maps,aliases)
         known_detail=target and detail_state(rows,target) in ('pending','completed','locked')
@@ -299,7 +306,7 @@ def return_to_roster(app,maps,*,expected=None,excluded=(),rows=None):
         frame=app.shot('paradox_batch_dispatch_roster');rows=app.ocr(frame);proof.append(str(frame))
     else:
         return dict(target=None,evidence=proof,reason='paradox_return_limit_unverified')
-    return dict(rows=rows,evidence=proof,status='roster' if single.sorted_roster(rows) else 'home')
+    return dict(rows=rows,evidence=proof,status='home' if is_home(rows) else 'roster')
 
 
 def fast_pending(app,maps,excluded):
@@ -308,13 +315,17 @@ def fast_pending(app,maps,excluded):
     returned=return_to_roster(app,maps,excluded=excluded)
     if returned.get('reason'):return returned
     rows=returned['rows'];proof=returned['evidence']
-    if not (is_home(rows) or single.sorted_roster(rows)):
+    if not (is_home(rows) or single.sorted_roster(rows) or single.custom_sort_entry(rows)):
         return dict(target=None,evidence=proof)
-    choice=single.discover_one(app,maps,exclude=excluded)
+    choice=single.discover_one(app,maps,exclude=excluded,initial_rows=rows)
     proof.extend(choice['evidence'])
+    detail=choice.pop('detail_rows',None)
     if choice.get('target'):
-        frame=app.shot('paradox_batch_pending_detail');proof.append(str(frame))
-        return dict(target=choice['target'],state=detail_state(app.ocr(frame),choice['target']),evidence=proof)
+        state=detail_state(detail,choice['target']) if detail is not None else 'unknown'
+        if state in ('unknown','wrong_detail'):
+            frame=app.shot('paradox_batch_pending_detail');proof.append(str(frame))
+            state=detail_state(app.ocr(frame),choice['target'])
+        return dict(target=choice['target'],state=state,evidence=proof)
     return dict(choice,evidence=proof)
 
 
@@ -571,6 +582,13 @@ def batch_module(session,inputs,context,previous,operation):
         atomic_json(out/'receipt.json',dict(status=status,data=data,evidence=proof))
     def finish(reason,status='partial'):
         data['stop_reason']=reason;data['cleared_count']=len(clears)
+        if data.get('in_flight') or reason in ('settlement_unverified','settlement_archive_unverified','native_effect_unverified'):
+            data['next']='reconcile_effect'
+        elif reason in ('detail_or_navigation_unverified','pending_card_detail_unverified'):
+            data['next']='recover_current_page'
+        elif (unknown or data.get('deferred_before_submission')) and all(r.get('next')=='continue_independent'
+                for r in unknown+data.get('deferred_before_submission',[])):
+            data['next']='continue_independent'
         persist(status)
         return Result(status,'悖论真实新增通过 '+str(len(clears))+' 名；'+reason,tuple(proof),data)
     prior=set()
@@ -619,7 +637,7 @@ def batch_module(session,inputs,context,previous,operation):
                 if pending is not None:pending.pop(stage,None)
                 skipped.append(dict(target=maps[stage],reason='previous_native_effect_unverified'
                                     if stage in blocked else 'verified_loss_budget_exhausted'))
-            excluded=prior|exhausted|blocked;index=0
+            excluded=prior|exhausted|blocked;index=0;fast_enabled=True
             if retry_stage:
                 data['retry_stage']=retry_stage
                 target=maps.get(retry_stage)
@@ -631,12 +649,13 @@ def batch_module(session,inputs,context,previous,operation):
                 # Same account, exact requested stage only: no alternative
                 # target, no OperBox refresh or training/spending path.
                 chars=json.loads((Path(app._maa_install_root())/'resource/battle_data.json').read_text('utf-8-sig'))['chars']
-                candidates={ROLES.get(r.get('profession')) for r in chars.values() if r.get('name')==target['operator']}
+                candidates={ROLES.get(r.get('profession')) for k,r in chars.items()
+                            if re.fullmatch(r'char_\d+_\w+',k) and r.get('name')==target['operator']}
                 if len(candidates)!=1 or None in candidates:return finish('retry_stage_operator_role_unverified')
                 pending={retry_stage:dict(target=target,role=next(iter(candidates)))}
             while pending is None or pending:
                 boundary.remaining()
-                fast=dict(target=None,evidence=[]) if retry_stage else fast_pending(app,maps,excluded)
+                fast=dict(target=None,evidence=[]) if retry_stage or not fast_enabled else fast_pending(app,maps,excluded)
                 proof.extend(fast['evidence']);fast_target=fast.get('target')
                 if fast_target:
                     item=(dict(target=fast_target) if pending is None else pending.pop(fast_target['stage'],None))
@@ -648,6 +667,12 @@ def batch_module(session,inputs,context,previous,operation):
                 else:
                     if fast.get('point') or fast.get('reason') in ('excluded_return_unverified',
                             'paradox_return_scene_unverified','paradox_return_limit_unverified'):
+                        if inputs.get('scope')=='all' and not retry_stage:
+                            from operator_batch_recovery_v1 import operator_anchor
+                            anchor=operator_anchor(app,boundary.remaining)
+                            proof.extend(anchor['evidence'])
+                            if anchor['verified']:
+                                fast_enabled=False;data['fast_path_deferred']='use_named_box_candidates';persist();continue
                         unknown.append(dict(reason='pending_card_detail_unverified'))
                         return finish('pending_card_detail_unverified')
                     if pending is None:
@@ -675,9 +700,29 @@ def batch_module(session,inputs,context,previous,operation):
                     unknown.append(dict(target=target,reason=state))
                     # A navigation/identity error leaves an unknown scene: do not
                     # start the next locator or blindly call home again.
-                    if row.get('recoverable'):continue
+                    if (not retry_stage and inputs.get('scope')=='all' and
+                            (row.get('recoverable') or state in ('locator_unverified','profile_identity_unverified','wrong_detail','unknown'))):
+                        from operator_batch_recovery_v1 import operator_anchor
+                        anchor=operator_anchor(app,boundary.remaining)
+                        proof.extend(anchor['evidence'])
+                        unknown[-1].update(before_action=True,anchor=anchor,next='continue_independent' if anchor['verified'] else 'recover_current_page')
+                        persist()
+                        if anchor['verified']:
+                            fast_enabled=False;continue
                     return finish('detail_or_navigation_unverified')
-                reason,entry=run_pending_attempts(app,target,out/f'{index:03d}',boundary,data,proof,persist)
+                try:
+                    reason,entry=run_pending_attempts(app,target,out/f'{index:03d}',boundary,data,proof,persist)
+                except single.BeforeSubmissionError as exc:
+                    if data.get('in_flight'):return finish('native_effect_unverified')
+                    if retry_stage or inputs.get('scope')!='all':raise
+                    from operator_batch_recovery_v1 import operator_anchor
+                    anchor=operator_anchor(app,boundary.remaining);proof.extend(anchor['evidence'])
+                    data['before_submission']=dict(data.get('before_submission',{}),reason=str(exc))
+                    data.setdefault('deferred_before_submission',[]).append(dict(target=target,reason=str(exc),before_action=True,
+                        anchor=anchor,next='continue_independent' if anchor['verified'] else 'recover_current_page'))
+                    persist()
+                    if anchor['verified']:fast_enabled=False;continue
+                    data['next']='recover_current_page';return finish('before_submission')
                 if reason in ('no_exact_job','verified_loss_budget_exhausted','previous_native_effect_unverified'):
                     skipped.append(dict(target=target,reason=reason));persist()
                     if inputs.get('scope','one')=='one':return finish(reason)
@@ -689,7 +734,7 @@ def batch_module(session,inputs,context,previous,operation):
                 persist()
                 if limit is not None and len(clears)>=limit:
                     return finish('requested_clear_limit_reached','succeeded')
-            complete=box is not None and not issues and not unknown
+            complete=box is not None and not issues and not unknown and not data.get('deferred_before_submission')
             if complete:
                 accounted={row['target']['stage'] for row in inspected
                            if row.get('state') in ('pending','completed','locked')}|prior

@@ -52,15 +52,24 @@ def main(daily=False):
     data = dict(schema_version=1, account_key='synthetic-receiver-not-game-fact',
         game_package='com.hypergryph.arknights', mumu_root=str(ROOT / 'outputs/fixture-mumu'),
         python=sys.executable, resources=dict(originium=0, medicine=0), base_plan=str(base.relative_to(ROOT)))
-    profile.write_text(json.dumps(data), encoding='utf-8')
-    setup.initialise(profile)
-    checked = setup.configured(profile)[2]
+    from tempfile import TemporaryDirectory
+    # This tests a standalone install, not the developer's live chat or its popup.
+    with TemporaryDirectory(prefix='maa-fixture-') as folder, patch.dict(os.environ):
+        os.environ.pop('CODEX_THREAD_ID',None)
+        probe(installed=Path(folder),profile=profile,data=data,daily=daily)
+
+
+def probe(*,installed,profile,data,daily):
+    import receiver_setup_v1 as setup
+    import maa_connection_v1 as con
+    data['maa_root']=str(installed)
+    for name in ('MAA.exe','MAA.dll','MaaCore.dll','resource/tasks/tasks.json','resource/item_index.json'):
+        p=installed/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text('{}')
     if daily:
         # Explicit fake MAA installation data, not an installed/user tree.
         # Keep real resource loaders and route wrappers in the exercised path.
         import event_tl_route_v1 as tl
         import maa_series_resource_v1 as series
-        installed = ROOT / '.runtime_maa/MAA-App'
         tasks = installed / 'resource/tasks/tasks.json'
         tasks.parent.mkdir(parents=True, exist_ok=True)
         tasks.write_text(json.dumps({'FightSeries-Icon': series.LEGACY_ICON,
@@ -79,13 +88,18 @@ def main(daily=False):
             path.write_bytes(raw)
         (tile / 'overview.json').write_text(json.dumps(overview), encoding='utf-8')
         (installed / 'resource/item_index.json').write_text('{}', encoding='utf-8')
-        for name in ('MAA.exe', 'MAA.dll', 'MaaCore.dll'):
-            (installed / name).touch()
         (installed / 'resource/tasks/UiTheme').mkdir(parents=True, exist_ok=True)
+    profile.write_text(json.dumps(data), encoding='utf-8')
+    setup.initialise(profile)
+    checked = setup.configured(profile)[2]
     sys.addaudithook(audit)
     sys.modules.setdefault('uiautomation', SimpleNamespace(__file__='synthetic-ui-no-actions'))
     hit = []
-    with setup.environment(data):
+    detector=con.foreign_gui
+    with patch.object(con,'foreign_gui',lambda context:detector(context,processes=[])), \
+         setup.environment(data,operations=['daily.full' if daily else 'observe'],launch=True):
+        assert con.context()['route']==('isolated_gui' if daily else 'installed')
+        assert Path(con.context()['source'])==installed
         import local_ocr_v6_small_v2 as ocr
         def selected_consumer(app):
             assert Path(app.BASE).resolve() == ROOT

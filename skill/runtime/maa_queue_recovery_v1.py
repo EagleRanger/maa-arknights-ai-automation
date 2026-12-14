@@ -62,6 +62,7 @@ def boundary(app, **kwargs):
                 app.log('[MAA队列恢复] 保留原控制器、游戏、MAA及模拟器，等待AI接回')
                 return False
             return cleanup(*a, **k) if cleanup else None
+        from maa_disconnect_v1 import boundary as offline
         with patch.object(app, 'run_maa_daily_tasks', start), \
-             patch.object(app, 'cleanup_after_task', keep_scene, create=True):
+             patch.object(app, 'cleanup_after_task', keep_scene, create=True), offline(app):
             yield

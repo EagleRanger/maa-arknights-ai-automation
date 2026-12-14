@@ -128,8 +128,8 @@ def worker(path):
             import time
             time.sleep(min(10,max(0,float(req['probe_delay']))))
         return
-    from maa_portable_runtime_v1 import bind, PORTABLE_ROOT
-    if Path(req['portable_root']).resolve()!=PORTABLE_ROOT.resolve():
+    from maa_portable_runtime_v1 import bind, active_root
+    if Path(req['portable_root']).resolve()!=active_root().resolve():
         raise ValueError('portable MAA identity mismatch')
     import arknights_daily_runtime_v12 as app
     bind(app)

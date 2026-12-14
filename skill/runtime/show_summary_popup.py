@@ -5,6 +5,17 @@ import json
 import os
 import sys
 import traceback
+import tempfile
+from ark_window_style import launch, presentation
+
+
+def show_result(payload):
+    payload=presentation(payload)
+    # Unique private input for this window, never reread another run's payload.
+    with tempfile.TemporaryDirectory(prefix='ark_receipt_') as tmp:
+        path=os.path.join(tmp,'report.json')
+        with open(path,'w',encoding='utf-8') as f:json.dump(payload,f,ensure_ascii=False)
+        if launch('report',path).wait()!=0:raise RuntimeError('结果窗未正常退出')
 
 
 def configure_dpi_awareness(winapi=None):
@@ -54,7 +65,11 @@ def main():
         # 2026-09-20: remove MB_TOPMOST(0x40000). The result dialog must stop
         # floating above everything and jumping when focus changes.
         flags = 0x00010000 | 0x00000040
-        ctypes.windll.user32.MessageBoxW(0, message, title, flags)
+        try:
+            show_result(dict(payload,title=title,message=message))
+        except Exception:
+            with open(error_path,'w',encoding='utf-8') as handle:traceback.print_exc(file=handle)
+            ctypes.windll.user32.MessageBoxW(0, message, title, flags)
         try:
             os.unlink(payload_path)
         except OSError:

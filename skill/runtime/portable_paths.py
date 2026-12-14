@@ -24,8 +24,10 @@ def resolve_path(kind, relative=""):
             root = (Path(local) if local else Path.home() / "AppData" / "Local") / "MAA-App"
     elif kind == "mumu":
         selected = os.environ.get("ARKNIGHTS_MUMU_ROOT")
-        programs = os.environ.get("ProgramFiles") or (os.environ.get("SystemDrive", "C:") + "\\Program Files")
-        root = Path(selected) if selected else Path(programs) / "Netease" / "MuMuPlayer-12.0"
+        from mumu_install_v1 import install_root, adb_path
+        root = install_root(selected)
+        if str(relative).replace("\\", "/") == "shell/adb.exe":
+            return adb_path(root, os.environ.get("ARKNIGHTS_ANDROID_VERSION"))
     elif kind == "user":
         root = Path.home()
     else:

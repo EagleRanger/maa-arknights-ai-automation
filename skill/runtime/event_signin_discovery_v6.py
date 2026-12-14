@@ -96,6 +96,44 @@ def list_page(items):
     return any(word in text for word in ('活动中心', '活动列表'))
 
 
+def home_award_probe(app,path,items):
+    """Read current MAA Award templates. A calendar NEW badge is not a sign-in."""
+    import cv2
+    import numpy as np
+    source=getattr(app,'_maa_install_root',None)
+    if not callable(source) or not home_anchors(items) or entries(items):return None
+    try:
+        image=cv2.imdecode(np.fromfile(str(path),np.uint8),1)
+        if image is None or image.shape[:2]!=(1080,1920):return None
+        image=cv2.resize(image,(1280,720),interpolation=cv2.INTER_AREA)
+        folder=Path(source())/'resource/template/Award'
+        scores={}
+        for name,rect in [('AwardNeedExpand',(0,192,155,115)),('AwardNotNeedExpand',(0,192,155,115)),
+                          ('SignInEventEntryIcon',(5,21,203,258))]:
+            x,y,w,h=rect
+            template=cv2.imdecode(np.fromfile(str(folder/(name+'.png')),np.uint8),1)
+            if template is None:return None
+            scores[name]=round(cv2.minMaxLoc(cv2.matchTemplate(
+                image[y:y+h,x:x+w],template,cv2.TM_CCOEFF_NORMED))[1],4)
+        if max(scores.values())>=.5:return None
+        if any(0<=x<=310 and 100<=y<=430 and compact(label) for label,x,y in items):return None
+        # The left rail must actually be empty, not merely undecodable text.
+        left=image[86:277,9:190]
+        if left.std()<5:return None
+        bright=np.all(left>210,axis=2)
+        if bright.mean()>.015:
+            # Pale lobby artwork can be white, but does not have the
+            # strokes and dark surround of a folded activity tab.
+            gray=cv2.cvtColor(left,cv2.COLOR_BGR2GRAY)
+            ink=cv2.morphologyEx(gray,cv2.MORPH_TOPHAT,np.ones((11,11),np.uint8))
+            if (bright.mean()>.25 or (bright & (ink>60)).mean()>.004
+                    or (gray<80).mean()>.05 or (cv2.Canny(gray,90,170)>0).mean()>.08):
+                return None
+        return scores
+    except (OSError,ValueError,cv2.error):
+        return None
+
+
 def service(app, *, max_entries=10, max_views=6, day=None):
     """One safe-boundary scan. Unknown pages are evidence, not success."""
     result = dict(component='ARK-EVENT-SIGNIN-DISCOVERY-V6', game_day=day or game_day(),
@@ -187,6 +225,17 @@ def service(app, *, max_entries=10, max_views=6, day=None):
             # Do not infer its behaviour from its shape or its NEW badge.
             if rows and all(row['key'] in seen for row in rows):
                 return finish('visible_signin_entries_checked', items, complete=True)
+            first=home_award_probe(app,path,items)
+            if first and not result['entries'] and not result['actions']:
+                app.wait(1)
+                second_path,second_items,_=frame('visible_recheck')
+                second=home_award_probe(app,second_path,second_items)
+                if second and second_path!=path and not home_control(second_path,second_items):
+                    result.update(observation_scope='visible_home_entries_only',
+                                  native_award_checks=[first,second],all_event_rewards_claimed=False)
+                    return finish('no_visible_signin_entry',second_items,complete=True)
+                if not home_anchors(second_items):
+                    return finish('home_changed_during_discovery',second_items)
             return finish('expanded_activity_inventory_unverified', items)
         # Scroll only an explicitly recognised activity-list panel, not home,
         # a shop, battle, or a reward calendar. Same contents bound the loop.

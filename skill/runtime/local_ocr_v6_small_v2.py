@@ -34,6 +34,18 @@ def preflight(root=ROOT):
             raise ValueError('OCR model fingerprint changed: ' + row['path'])
     if not Path(data['base_python']).is_file():
         raise FileNotFoundError('OCR Python missing')
+    # A Windows venv launcher owns a child, not the inference process itself.
+    # Ask that interpreter for its matching base; preserve PID/model checks.
+    python = Path(data['base_python'])
+    if os.name == 'nt' and (python.parent.parent/'pyvenv.cfg').is_file():
+        probe = subprocess.run([str(python), '-I', '-X', 'utf8', '-c',
+            'import sys; print(sys._base_executable)'], capture_output=True,
+            text=True, encoding='utf-8', env=dict(os.environ, PYTHONIOENCODING='utf-8'),
+            timeout=8, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        real = Path(probe.stdout.strip())
+        if probe.returncode or not real.is_absolute() or not real.is_file() or real == python:
+            raise ValueError('OCR 需要该虚拟环境对应的真实 python.exe；请检查 base_python')
+        data['base_python'] = str(real)
     if not (root / data['environment'] / 'Lib/site-packages/rapidocr/__init__.py').is_file():
         raise FileNotFoundError('Isolated OCR environment missing')
     versions = {d.metadata['Name'].lower().replace('_', '-'): d.version

@@ -152,11 +152,15 @@ def test_two_named_bulk_targets_share_one_box_keep_order_and_never_touch_others(
             return_value=dict(account=who,own_opers=owned,evidence='box')) as box,patch(
             'module_target_flow_v1.inspect_named',return_value=dict(status='ready',state='ready',verified_level=1)) as inspect,patch(
             'module_target_flow_v1.develop_named',side_effect=[
-                dict(status=first_status,verified_level=first_level,home_verified=True,spending_submitted=True),
+                dict(status=first_status,verified_level=first_level,home_verified=True,spending_submitted=first_status!='materials_short'),
                 dict(status='level_verified',verified_level=3,home_verified=True,spending_submitted=True)]) as develop:
         _,run=binding(task)
         result=run(session,opts,ctx,{},task)
     box.assert_called_once()
+    if first_status=='ambiguous':
+        assert result.status=='partial' and result.data['next']=='reconcile_effect'
+        assert [c.args[1]['name'] for c in develop.call_args_list]==['乙']
+        return
     assert [c.args[1]['name'] for c in inspect.call_args_list]==['乙','甲']
     assert [c.args[1]['name'] for c in develop.call_args_list]==['乙','甲']
     assert result.status==want and json.loads(Path(result.data['details']).read_text(encoding='utf8'))['verified_targets']==(

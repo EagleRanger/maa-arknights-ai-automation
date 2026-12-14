@@ -12,6 +12,8 @@ import hashlib
 from ark_host.cooperation_v1 import read_message
 
 REASONS = {
+    'startup_home_unverified',
+    'unknown_startup_120s',  # startup navigation only; does not claim a business result
     'navigation_ocr_unverified_preserve_scene',
     'activity_return_unverified_preserve_scene',
     'training_return_home_unverified_preserve_scene',

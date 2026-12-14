@@ -16,6 +16,13 @@ if __name__=='__main__':
     if a.mode=='effect':
         if not a.before or not a.after:p.error('effect needs --before and --after')
         result=accept_observed_effect(a.plan,a.step,a.before,a.after,evidence)
+        from event_store_review_v1 import report_addendum
+        note=report_addendum(a.plan,a.step)
+        if note:
+            result=dict(result,daily_addendum=str(note))
+            from executor_turn_end_v1 import arm
+            source=evidence.get('predecessor_run_id') or a.plan.resolve().parent.name
+            arm(ROOT,source,existing=True)
     else:
         result=(existing_repairs if a.mode=='already-repaired' else existing_store)(a.plan,a.step,evidence)
     print(json.dumps(result,ensure_ascii=False))

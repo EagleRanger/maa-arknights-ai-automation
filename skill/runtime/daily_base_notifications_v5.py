@@ -12,7 +12,7 @@ from ark_host.page_observation_v1 import base_frame
 def empty_overview(path, items):
     if not overview(items): return False
     if any(w in ' '.join(str(t) for t, x, y in items)
-           for w in ('获得物资', '点击全部', '确认升级', '网络连接')): return False
+           for w in ('获得信用点','获得物资', '点击全部', '确认升级', '网络连接')): return False
     frame = cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_COLOR)
     if frame is None or frame.shape != (1080, 1920, 3): return False
     roi = cv2.cvtColor(frame[100:185, 1750:1920], cv2.COLOR_BGR2HSV)

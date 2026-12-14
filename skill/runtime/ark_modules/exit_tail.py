@@ -104,7 +104,8 @@ class ExitTail:
         if not self.available(): return blocked('退出收尾未接管：队列/控制权/截止条件不符')
         app = self.app
         if self.home() is not True:
-            return Result('partial', '退出收尾未确认首页，未开始领取队列')
+            return Result('partial', '退出收尾未确认首页，未开始领取队列',
+                          data={'before_action':True,'next':'recover_current_page'})
         path = str(Path(app.MAA_CONFIG)/'gui.new.json')
         original = app._read_json_file(path, {})
         desired = collection_config(app, original, chains)

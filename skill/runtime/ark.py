@@ -14,7 +14,7 @@ import time
 
 import receiver_setup_v1 as setup
 from receiver_catalog_v1 import BY_ID, describe, validate
-from receiver_goals_v1 import BY_GOAL, describe as describe_goals, compile_goal, goal_steps
+from receiver_goals_v1 import BY_GOAL, EXECUTABLE_CHOICES, describe as describe_goals, compile_goal, goal_steps, menu, resolve_name
 
 ROOT = Path(__file__).resolve().parent
 
@@ -56,6 +56,14 @@ def checked_inputs(task, file=None):
     return value
 
 
+def first_use(requested):
+    """Expose the same handoff at the actual unbound entry, not just in the manual."""
+    from receiver_onboard_v1 import handoff
+    card=handoff(root=ROOT)
+    emit(dict(card,requested=requested,requested_task_started=False))
+    return 2
+
+
 def task_files(task):
     return {
         'operator.training': ['runtime_state/operator_training_plan.json'],
@@ -70,12 +78,20 @@ def task_files(task):
     }.get(task, [])
 
 
-def check_task(task, inputs, data):
+def check_task(task, inputs, data, *, independent=False):
     row = validate(task, inputs)
     if task == 'daily.custom':
         selected = goal_steps(task, inputs)
-        checked = [dict(task=step['task'], result=check_task(step['task'], step.get('inputs', {}), data))
-                   for step in selected]
+        checked=[];ready=set()
+        for step in selected:
+            try:
+                if not set(step.get('requires',()))<=ready:raise ValueError('前置项未就绪')
+                item=check_task(step['task'],step.get('inputs',{}),data);ready.add(step['key'])
+            except (ValueError,OSError,KeyError) as exc:
+                if not independent:raise
+                item={'status':'blocked_before_action','detail':str(exc)}
+            checked.append(dict(task=step['task'],result=item))
+        if not ready:raise ValueError('所选模块均未就绪：'+'；'.join(str(i['result'].get('detail','')) for i in checked))
         return dict(status='selected_modules_checked', modules=checked)
     missing = [p for p in task_files(task) if not (ROOT / p).is_file()]
     if task in ('base.prepare', 'base.infrast', 'daily.full', 'daily.final', 'goal.base'):
@@ -146,6 +162,8 @@ def run_task(args, *, internal=False):
         validate(task, inputs)
         goal = dict(id=args.task, requested=goal_inputs)
     row = BY_ID[task]
+    if row.route=='session-tool' and not (ROOT/setup.BINDING).is_file():
+        return first_use(args.task)
     if row.route == 'offline':
         if task=='vouchers.gui.plan':
             from voucher_exchange_plan_v1 import gui_plan
@@ -175,11 +193,30 @@ def run_task(args, *, internal=False):
         result = session_tool(task, output_path(args.output), inputs)
         emit(dict(status='helper_returned_not_business_completion', task=task, result=result))
         return 0
-    data, target, checked = setup.configured(args.profile)
+    try:data, target, checked = setup.configured(args.profile)
+    except FileNotFoundError:
+        if (ROOT/setup.BINDING).is_file():raise  # broken existing binding: not a new user
+        if internal or task!='daily.full' or getattr(args,'inputs',None):return first_use(args.task)
+        from receiver_onboard_v1 import standard_request
+        intake=standard_request(root=ROOT,profile_path=args.profile)
+        emit(intake)
+        if not intake['can_start']:return 2
+        data,target,checked=setup.configured(args.profile)
     data = dict(data, _source_manifest_sha256=checked['manifest_sha256'])
+    if getattr(args,'keep_open',False):
+        if task!='daily.custom':raise ValueError('--keep-open 仅用于自选日常；其他目标沿原收尾规则')
+        data['auto_finish_custom_daily']=False
     if goal is not None:
         data = dict(data, current_goal=goal)
-    check_task(task, inputs, data)
+    if task=='daily.custom':check_task(task,inputs,data,independent=True)
+    else:check_task(task, inputs, data)
+    if row.route=='daily' or (task=='daily.custom' and not getattr(args,'inputs',None)):
+        from receiver_context_v1 import current
+        prior=current(ROOT)
+        if (prior.get('kind')=='daily' or prior.get('kind')=='module' and
+                (row.route=='daily' or prior.get('status')=='previous_version_review')):
+            emit(prior)
+            return 0 if prior.get('next_action')=='report' else 2
     if row.route == 'session' and goal is not None:
         pointer = ROOT / 'runtime_state/public_receiver_owner.json'
         if pointer.exists():
@@ -201,7 +238,8 @@ def run_task(args, *, internal=False):
                 from receiver_resume_v1 import decision
                 last=receipt.get('goal') or {}
                 if last.get('id') and compile_goal(last['id'],last.get('requested') or {})==(task,inputs):
-                    emit(dict(output=active['output'],**decision(receipt)));return 0
+                    from receiver_resume_v1 import supervision
+                    emit(dict(output=active['output'],**supervision(receipt,alive=True)));return 0
                 if decision(receipt)['next'] not in ('finish',):
                     raise ValueError('原目标未结清。先看 status；用户明确改目标时才用 continue。')
                 emit(submit(output_path(active['output']), dict(action='goal', goal=goal['id'], inputs=goal['requested'])))
@@ -210,7 +248,8 @@ def run_task(args, *, internal=False):
     out = output_path(args.output or 'outputs/' + default_name) if row.route != 'daily' else None
     if out is not None:
         emit(dict(status='goal_started_not_completed', goal=goal, output=str(out)))
-    with setup.environment(data):
+    rows=goal_steps(task,inputs)
+    with setup.environment(data,ROOT,operations=rows,launch=True):
         checked.update(setup.preflight(data, target))
         if row.route == 'tool':
             path = long_packet(data, inputs, out)
@@ -218,18 +257,38 @@ def run_task(args, *, internal=False):
         if row.route == 'daily':
             with setup.assembled(data, checked) as execute:
                 result = execute()
-            emit(dict(status='daily_returned_read_actual_manifest', exit_code=result,
-                      evidence_directory=str(ROOT / 'outputs/run_manifests')))
+            if data.get('_daily_run'):
+                from tools.ark_cooperation_control import process_alive
+                from receiver_context_v1 import daily_status
+                emit(dict(daily_status(ROOT,data['_daily_run'],process_alive),exit_code=result))
+            else:
+                emit(dict(status='daily_returned_read_actual_manifest', exit_code=result,
+                          evidence_directory=str(ROOT / 'outputs/run_manifests')))
             return int(result or 0)
         from receiver_session_v1 import serve
-        rows = goal_steps(task, inputs)
         with setup.assembled(data, checked, lambda app: serve(app, rows, out, data, deadline=args.deadline),
                              operations=[r['task'] for r in rows]) as execute:
             return int(execute() or 0)
 
 
+def resolved_inputs(goal, file=None, profile=None, data=None):
+    if isinstance(file,str) and file.lstrip().startswith('{'):
+        def unique(pairs):
+            obj=dict(pairs)
+            if len(obj)!=len(pairs):raise ValueError('参数字段重复；请核对后只填一次')
+            return obj
+        return json.loads(file,object_pairs_hook=unique)
+    if file:return setup.read(file)  # explicit one-run choice wins
+    if goal=='daily':
+        if data is None and (ROOT/setup.BINDING).is_file():
+            from receiver_habits_v2 import effective
+            data=effective(ROOT,setup.read(Path(profile) if profile else setup.bound_profile(ROOT,setup.read(ROOT/setup.BINDING))))
+        if data and 'daily_modules' in data:return {'modules':data['daily_modules']}
+    return {}
+
+
 def player_inputs(args):
-    v=setup.read(args.inputs) if args.inputs else {}
+    v=resolved_inputs(args.task,args.inputs,getattr(args,'profile',None))
     for attr,key in [('operator','operator'),('operators','operators'),('branch','branch'),('level','target_level'),('action','action')]:
         value=getattr(args,attr,None)
         if value is not None:
@@ -246,25 +305,46 @@ def player_inputs(args):
 
 
 def main(argv=None):
+    from receiver_context_v1 import integration, current
+    extension=integration(ROOT)
     parser = argparse.ArgumentParser(description='明日方舟公共接口；不带子命令只显示帮助，不启动游戏')
     subs = parser.add_subparsers(dest='command')
-    subs.add_parser('list', help='列出所有功能、实际入口和成熟度')
-    p = subs.add_parser('describe', help='查看业务目标、参数和支持范围')
-    p.add_argument('task', choices=tuple(BY_GOAL))
+    subs.add_parser('current',help='只读当前安装的进度、原会话及下一步；不启动游戏')
+    p=subs.add_parser('preferences',help='查看个人习惯；提供修改文件默认只预览')
+    p.add_argument('--stage',help='查本账号指定关的私人打法；仅建议，不执行')
+    p.add_argument('--layer',choices=('normal','challenge','hard'))
+    p.add_argument('--set',dest='changes')
+    p.add_argument('--apply',action='store_true')
+    if extension:extension.register(subs)
+    p=subs.add_parser('list', help='列出玩家目标；参数和示例按需 describe')
+    p.add_argument('--details',action='store_true',help='展开原完整功能表')
+    p = subs.add_parser('describe', help='按目标编号或常用中文查正式入口；不执行')
+    p.add_argument('task')
     p = subs.add_parser('template', help='输出目标参数模板；不会执行')
-    p.add_argument('task', choices=tuple(BY_GOAL))
+    p.add_argument('task', choices=EXECUTABLE_CHOICES)
     p = subs.add_parser('init', help='按本机配置生成可运行绑定；不覆盖用户修改、不启动游戏')
     p.add_argument('--profile')
+    p = subs.add_parser('onboard', help='首次接入：只读盘点、一次确认；不启动游戏')
+    p.add_argument('--mumu-root',help='仅非标准目录或多套 MuMu 时填写')
+    p.add_argument('--maa-root',help='仅未找到或有多套 MAA 时，指定已有 MAA.exe 或安装目录；不用复制')
+    p.add_argument('--apply',metavar='确认单.json',help='只应用玩家已确认的选择；不覆盖已有账号')
+    p=subs.add_parser('upgrade',help='旧用户交接/本地合并：默认只核对，不下载')
+    p.add_argument('--installed',required=True,help='原安装中含 SKILL.md 的目录')
+    p.add_argument('--old-zip');p.add_argument('--new-zip')
+    p.add_argument('--apply',action='store_true',help='仅明确要求更新时应用无冲突差异')
     p = subs.add_parser('check', help='只检查配置/源码；--probe附加本机环境检查，不开游戏')
-    p.add_argument('--profile'); p.add_argument('--task', choices=tuple(BY_GOAL))
+    p.add_argument('--profile'); p.add_argument('--task', choices=EXECUTABLE_CHOICES)
     p.add_argument('--inputs'); p.add_argument('--probe', action='store_true')
     p = subs.add_parser('run', help='执行用户业务目标；内部步骤由脚本安排')
-    p.add_argument('task', choices=tuple(BY_GOAL)); p.add_argument('--profile')
+    p.add_argument('--keep-open',action='store_true',help='明确要观察或接手时，自选日常不自动补领关机')
+    p.add_argument('task', choices=EXECUTABLE_CHOICES); p.add_argument('--profile')
     p.add_argument('--inputs'); p.add_argument('--output'); p.add_argument('--deadline')
     p = subs.add_parser('sequence', help='高级配套：内部步骤清单，不是正常调用必经步骤')
     p.add_argument('--plan', required=True); p.add_argument('--profile'); p.add_argument('--output', required=True)
     p.add_argument('--deadline')
     p = subs.add_parser('status', help='读原会话结果、截图和待处理动作，不重复启动')
+    p.add_argument('--wait',type=int,default=0,metavar='秒',help='正在执行时等待状态变化，最多60秒；不读取游戏画面')
+    p.add_argument('--details',action='store_true',help='展开原步骤清单；原始证据在 receipt.json')
     p.add_argument('--output', required=True)
     p = subs.add_parser('action', help='向原会话提交AI按实图决定的操作，不开第二个控制器')
     p.add_argument('--output', required=True); p.add_argument('--json', required=True, help='命令JSON文件')
@@ -273,13 +353,13 @@ def main(argv=None):
     p = subs.add_parser('finish', help='结束本次任务：内部补收新待办后关闭，不重跑日常')
     p.add_argument('--output', required=True); p.add_argument('--collection-key')
     p = subs.add_parser('continue', help='在原会话继续一个业务目标，不手工拼内部步骤')
-    p.add_argument('task', choices=tuple(BY_GOAL)); p.add_argument('--output', required=True); p.add_argument('--inputs')
+    p.add_argument('task', choices=EXECUTABLE_CHOICES); p.add_argument('--output', required=True); p.add_argument('--inputs')
     p = subs.add_parser('debug', help='异常接回/研发配套，不是用户业务目标')
     p.add_argument('operation', choices=('list', 'describe', 'run'))
     p.add_argument('task', nargs='?', choices=tuple(BY_ID)); p.add_argument('--profile')
     p.add_argument('--inputs'); p.add_argument('--output'); p.add_argument('--deadline')
     p=subs.add_parser('plan',help='预览玩家请求将执行的目标；不配置账号、不操作游戏')
-    p.add_argument('task',choices=tuple(BY_GOAL));p.add_argument('--inputs')
+    p.add_argument('task',choices=EXECUTABLE_CHOICES);p.add_argument('--inputs')
     for n in ('plan','run','continue'):
         cmd=subs.choices[n]
         cmd.add_argument('--operator');cmd.add_argument('--branch');cmd.add_argument('--level',type=int)
@@ -291,16 +371,43 @@ def main(argv=None):
     p=subs.add_parser('resume',help='按原会话回执续一个未执行的步骤；不重放已完成或不明操作')
     p.add_argument('--output',required=True);p.add_argument('--check-only',action='store_true')
     args = parser.parse_args(argv)
+    if extension:
+        result=extension.route(ROOT,args)
+        if result is not None:return result
+    if args.command=='current':
+        emit(current(ROOT));return 0
+    if args.command=='preferences':
+        if not (ROOT/setup.BINDING).is_file():return first_use('preferences')
+        from receiver_habits_v2 import command,stage_card
+        if args.layer and not args.stage:raise ValueError('请同时指定 --stage')
+        change=setup.read(args.changes) if args.changes else None
+        if args.changes and not isinstance(change,dict):raise ValueError('修改必须是 JSON 对象')
+        emit(stage_card(ROOT,args.stage,args.layer or 'normal',change,apply=args.apply)
+             if args.stage else command(ROOT,change,apply=args.apply))
+        return 0
     if args.command=='plan':
         task,v=compile_goal(args.task,player_inputs(args));validate(task,v)
-        emit(dict(task=task,inputs=v,game_actions=0));return 0
+        result=dict(task=task,inputs=v,game_actions=0)
+        if task in ('mainline.stage','resource.farm','activity.stage') and v.get('stage') and (ROOT/setup.BINDING).is_file():
+            from receiver_habits_v2 import stage_card
+            card=stage_card(ROOT,v['stage'],v.get('layer','normal'))
+            if card['candidate']:result['personal_advice_not_instructions']=card
+        emit(result);return 0
     if args.command is None:
         parser.print_help()
         return 0
     if args.command == 'list':
-        emit(describe_goals()); return 0
+        rows=describe_goals() if args.details else menu()
+        emit(extension.describe(ROOT,rows) if extension else rows);return 0
     if args.command == 'describe':
-        emit(describe_goals(args.task)[0]); return 0
+        goal=resolve_name(args.task)
+        if goal is None:
+            emit(dict(status='no_exact_goal',next=['ark.py','list'],game_actions=0));return 2
+        rows=describe_goals(goal)
+        if goal=='roguelike' and args.task.strip(' ?!。！？，,') in ('黑流加点','黑流树海加点'):
+            rows[0].update(template=dict(theme='BlackFlow',mode='growth'),
+                           notes='只加点，不开探索。先用 plan roguelike --inputs 和此模板预览。')
+        emit((extension.describe(ROOT,rows) if extension else rows)[0]);return 0
     if args.command == 'template':
         emit(BY_GOAL[args.task].template); return 0
     if args.command == 'debug':
@@ -311,21 +418,43 @@ def main(argv=None):
         if args.operation == 'describe':
             emit(describe(args.task)[0]); return 0
         return run_task(args, internal=True)
+    if args.command=='upgrade':
+        from receiver_upgrade_v1 import existing_card,transfer
+        if not args.old_zip and not args.new_zip and not args.apply:
+            emit(existing_card(args.installed));return 0
+        if not args.new_zip:raise ValueError('用 --new-zip 指定完整的新 ZIP；默认仅预览')
+        value=transfer(args.installed,args.old_zip,args.new_zip,apply=args.apply)
+        emit(value);return 0 if value['status'] in ('review_before_apply','already_current','updated_preserving_local_data') else 2
+    if args.command == 'onboard':
+        from receiver_onboard_v1 import handoff
+        answers=setup.read(args.apply) if args.apply else None
+        if args.apply and not isinstance(answers,dict):raise ValueError('确认单须为 JSON 对象')
+        emit(handoff(answers=answers,selected=args.mumu_root,maa_root=args.maa_root,root=ROOT));return 0
     if args.command == 'init':
+        if (not (ROOT/setup.BINDING).exists() and
+                (not Path(args.profile or ROOT/setup.PROFILE).is_file() or not (ROOT/'config/game_runtime_target_v1.json').is_file())):
+            return first_use('init')
         emit(setup.initialise(args.profile)); return 0
     if args.command == 'check':
+        if not (ROOT/setup.BINDING).is_file():return first_use(args.task or 'check')
         data, target, checked = setup.configured(args.profile)
         if args.task:
-            task, inputs = compile_goal(args.task, setup.read(args.inputs) if args.inputs else {})
+            task, inputs = compile_goal(args.task, resolved_inputs(args.task,args.inputs,data=data))
             checked['goal'] = args.task
             checked['task'] = check_task(task, inputs, data)
         if args.probe:
-            with setup.environment(data):
+            requested=goal_steps(task,inputs) if args.task else []
+            with setup.environment(data,ROOT,operations=requested):
                 checked.update(setup.preflight(data, target))
         emit(dict(checked, game_actions=0)); return 0
     if args.command == 'run':
         return run_task(args)
     out = output_path(args.output)
+    if args.command=='status' and args.details and args.wait:
+        raise ValueError('等待用 status --wait；展开步骤用 status --details。')
+    if args.command=='status' and not args.details:
+        from receiver_resume_v1 import read_status
+        emit(read_status(out,args.wait));return 0
     if args.command in ('status','resume'):
         receipt = setup.read(out / 'receipt.json')
         from receiver_resume_v1 import decision
@@ -348,12 +477,14 @@ def main(argv=None):
         emit(dict(advice,goal=receipt.get('goal'),error=receipt.get('error'),cleanup_verified=receipt.get('cleanup_verified')))
         return 0
     if args.command == 'sequence':
+        if not (ROOT/setup.BINDING).is_file():return first_use('sequence')
         from receiver_session_v1 import steps, serve
         rows = steps(setup.read(args.plan))
         data, target, checked = setup.configured(args.profile)
+        data=dict(data,_source_manifest_sha256=checked['manifest_sha256'])
         for row in rows:
             check_task(row['task'], row.get('inputs', {}), data)
-        with setup.environment(data):
+        with setup.environment(data,ROOT,operations=rows,launch=True):
             checked.update(setup.preflight(data, target))
             with setup.assembled(data, checked, lambda app: serve(app, rows, out, data, deadline=args.deadline),
                                  operations=[r['task'] for r in rows]) as execute:

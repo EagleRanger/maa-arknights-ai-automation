@@ -173,7 +173,6 @@ def open_detail(app, original, event, stage, *, tag='event_detail', ensure_map=T
 
 @contextmanager
 def boundary(app):
-    import event_attention_dispatch as dispatch
     old_open = app._open_event_stage_detail
     old_locate = app._locate_event_stage
     old_state = app.get_state
@@ -195,7 +194,6 @@ def boundary(app):
     def located(display_name, event=None):
         return locate_visible(app, old_locate, display_name, event)
 
-    with patch.dict(dispatch.REASON_LABELS, {'event_navigation_recovery_exhausted': '页面偏离后已尝试恢复三轮，仍未回到目标关卡'}), \
-         patch.object(app, '_open_event_stage_detail', opened), \
+    with patch.object(app, '_open_event_stage_detail', opened), \
          patch.object(app, '_locate_event_stage', located), patch.object(app, 'get_state', state):
         yield

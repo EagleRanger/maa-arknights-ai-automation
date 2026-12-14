@@ -252,9 +252,12 @@ def presentation():
             manifest=json.loads(Path(path).read_text(encoding='utf-8-sig'))
             if (manifest.get('run_id')!=run_id or (manifest.get('run_summary') or {}).get(KEY)!=v):
                 raise ValueError('final daily execution vector does not match its owner manifest')
-            if (manifest.get('business_complete') is not True or manifest.get('cleanup_verified') is not True
-                    or manifest.get('error')):
-                report.setdefault('domain_issues',[]).append('本轮宿主尚未确认业务及清理终态')
+            issues=report.setdefault('domain_issues',[])
+            if manifest.get('business_complete') is not True and not issues:
+                issues.append('本轮仍有业务项未核实')
+            if manifest.get('cleanup_verified') is not True and '本轮清理未核实' not in issues:
+                issues.append('本轮清理未核实')
+            if manifest.get('error') and '宿主报告运行异常' not in issues:issues.append('宿主报告运行异常')
             project(report,v,run_id)
             ledger=report.get('execution_accounting') or {}
             if ledger and ledger.get('run_id')==run_id:
@@ -276,11 +279,19 @@ def presentation():
                 states[k]=dict(completed=ok,ok=ok,errored=status=='incomplete')
             with patch.object(fmt,'CHAINS',{k:label for k,label in fmt.CHAINS.items() if k in names}):
                 value=fn(dict(report,chain_status=states),*args,**kw)
+            notice=(summary.get('event_toolbox_tail') or {}).get('execution_notice') or {}
+            if notice.get('responsible')=='execution_ai' and notice.get('step') and fn in (old_markdown,old_popup):
+                action='等核对实际扣款，不会重复购买' if notice.get('action')=='readback_only' else '待当前 AI 核实商店'
+                line=f"活动商店（本次报告时）：{notice['step']}，{action}；无需玩家操作。"
+                if fn is old_markdown:value=value.rstrip()+'\n\n'+line+'\n'
+                else:
+                    title,body,status=value;value=(title,body+'\n'+line,status)
             if fn is old_problems and 'Infrast' not in names:
                 value=[s for s in value if s!=sink.BASE_ISSUE]
             return value
         return read
     old_problems=sink.problems
+    old_markdown,old_popup=fmt.markdown,popup.summary
     with patch.object(sink,'reconcile_manifest',reconcile),patch.object(sink,'problems',wrap(old_problems)),patch.object(sink,'OLD_PROBLEMS',wrap(sink.OLD_PROBLEMS)), \
          patch.object(fmt,'completion_summary',wrap(fmt.completion_summary)),patch.object(fmt,'markdown',wrap(fmt.markdown)), \
          patch.object(popup,'summary',wrap(popup.summary)):

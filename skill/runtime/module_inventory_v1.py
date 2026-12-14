@@ -260,6 +260,8 @@ def census(session,inputs,context,previous,operation):
                                        if r['receipt'].get('status')=='level_verified' and
                                        r['operator'] in report.get('verified_targets',[])],
                       outstanding=len(outstanding),not_scanned_count=len(report.get('not_scanned',[])),
+                      next=next((action for action in ('reconcile_effect','recover_current_page','continue_independent')
+                                 if any(r.get('next')==action for r in report['results'])),None),
                       material_decisions=decisions,inventory=str(md),details=str(sink.path)))
     def remaining():
         seconds=(datetime.fromisoformat(context.deadline)-datetime.now(timezone.utc)).total_seconds()
@@ -427,6 +429,18 @@ def census(session,inputs,context,previous,operation):
                         extra.update(roster_cursor=cursor,shallow=not (apply and requested_goal.get('branch')==b['branch']))
                         if not apply:extra['catalogue_sweep']=True
                     observed=inspect_named(app,goal,expected_account=box['account'],**extra)
+                    if observed.get('status') in ('profile_unverified','roster_lookup_unverified'):
+                        from operator_batch_recovery_v1 import operator_anchor
+                        anchor=operator_anchor(app,remaining)
+                        obs.update(state='profile_unverified',readback=observed)
+                        entry.update(state='profile_unverified',anchor=anchor,
+                                     next='continue_independent' if anchor['verified'] else 'recover_current_page')
+                        if name not in report['left']:report['left'].append(name)
+                        sink.save(report)
+                        if not anchor['verified']:
+                            report['not_scanned']=[r['name'] for r in rows if r['name'] not in visited]
+                            return done('partial','只读定位未命中且未确认返回列表，保留现场')
+                        break
                     titles={g['branch']:g['module_title'] for g in related}
                     for read in observed.get('related_branch_reads',[]):
                         v=read.get('verified_level');code=read.get('branch')
@@ -483,6 +497,7 @@ def census(session,inputs,context,previous,operation):
                             evidence=[observed['evidence']],identity_evidence=observed['identity_evidence'])
                     if apply:break
                 if opened and apply:break
+            if entry.get('state')=='profile_unverified':continue
             if not apply:
                 classified={'already_open','branch_unopened','needs_level','needs_promotion','materials_short','missions_pending',
                             'missions_and_materials_short','locked','ready'}
@@ -518,7 +533,19 @@ def census(session,inputs,context,previous,operation):
                                                expected_account=box['account'],remaining=remaining,spend_authorization=scope)
                     entry['preparation']=threshold
                     if threshold.get('status') not in ('threshold_verified','already_at_threshold'):
-                        entry['state']='preparation_unverified';report['left'].append(name);sink.save(report);continue
+                        entry['state']='preparation_unverified';report['left'].append(name);sink.save(report)
+                        if (not isinstance(threshold.get('submissions'),list) or
+                                any(s.get('outcome')!='readback' for s in threshold['submissions']) or
+                                (threshold.get('preparation') or {}).get('outcome') in ('armed','submitted')):
+                            entry['next']='reconcile_effect';report['not_scanned']=[r['name'] for r in rows if r['name'] not in visited]
+                            return done('partial','培养是否生效尚未核清，保留剩余名单')
+                        if threshold.get('home_verified') is not True:
+                            from operator_batch_recovery_v1 import operator_anchor
+                            entry['anchor']=operator_anchor(app,remaining)
+                            if not entry['anchor']['verified']:
+                                entry['next']='recover_current_page';report['not_scanned']=[r['name'] for r in rows if r['name'] not in visited]
+                                return done('partial','未确认安全页面，当前 AI 先查本次会话的最后一帧')
+                        entry['next']='continue_independent';continue
                 goal={k:b[k] for k in ('name','branch','module_title')};goal['target_level']=row_target
                 if name not in report['attempted']:report['attempted'].append(name);sink.save(report)
                 remaining()
@@ -537,12 +564,26 @@ def census(session,inputs,context,previous,operation):
                     # max_operators is a resource-action budget, not a limit on
                     # reading a card / discovering an unavailable job. Release
                     # the reservation only for explicit no-effect outcomes.
-                    pending=any(w in entry['state'] for w in ('pending','submission','submitted','effect_unverified','readback'))
-                    if (not pending and 'preparation' not in entry and not value.get('levels')
+                    pending=entry['state'] not in ('missions_pending','missions_and_materials_short') and any(
+                        w in entry['state'] for w in ('pending','submission','submitted','effect_unverified','readback'))
+                    if (not pending and not value.get('levels')
                             and not value.get('workshop_spending_submitted')
                             and value.get('spending_submitted') is False and all(m.get('battle_started') is False
                                   for m in value.get('mission_results',[]))):
-                        report['attempted'].remove(name)
+                        if 'preparation' not in entry:report['attempted'].remove(name)
+                        if value.get('home_verified') is not True:
+                            from operator_batch_recovery_v1 import operator_anchor
+                            entry['anchor']=operator_anchor(app,remaining)
+                            if not entry['anchor']['verified']:
+                                entry['next']='recover_current_page'
+                                report['not_scanned']=[r['name'] for r in rows if r['name'] not in visited]
+                                return done('partial','模组未提交但现场未确认，保留剩余名单')
+                        entry['next']='continue_independent'
+                    elif value.get('status')=='level_verified' and type(value.get('verified_level')) is int and value.get('home_verified') is True:
+                        entry['next']='continue_independent'
+                    else:
+                        entry['next']='reconcile_effect';report['not_scanned']=[r['name'] for r in rows if r['name'] not in visited]
+                        return done('partial','该干员存在未核清的模组/材料/战斗效果，停止进一步提交')
             sink.save(report)
         if not apply:
             report['not_scanned']=[r['name'] for r in rows if r['name'] not in visited]

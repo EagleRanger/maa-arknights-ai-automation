@@ -24,9 +24,9 @@ def empty_overview(path, items):
 
 def collect(app, claim_tasks=False, *, original):
     row = original(app, claim_tasks)
-    if row.get('reason') != 'notification_template_unverified':
+    if row.get('reason') not in ('notification_template_unverified','notification_page_unknown'):
         return row
-    p = row.get('before')
+    p = row.get('unconfirmed_panel_frame') or row.get('before')
     if not p or app._maa_task_queue_running() is not False or not empty_overview(p, app.ocr(p)):
         return row
     app.wait(1)

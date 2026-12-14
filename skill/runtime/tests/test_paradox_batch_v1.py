@@ -859,7 +859,9 @@ def test_official_battle_data_alias_allows_cold_return_from_current_profile(tmp_
 def test_all_return_consumers_accept_registered_english_profile_but_recheck_home_identity(tmp_path,monkeypatch):
     import operator_home_labels_v1
     resource=tmp_path/'resource';resource.mkdir()
-    (resource/'battle_data.json').write_text(json.dumps(dict(chars={'c':dict(name='弑君者',name_en='Crownslayer')})))
+    (resource/'battle_data.json').write_text(json.dumps(dict(chars={
+        'char_150_crown':dict(name='弑君者',name_en='Crownslayer'),
+        'trap_150_crown':dict(name='弑君者',name_en='test trap')})))
     monkeypatch.setattr(operator_home_labels_v1,'is_home',lambda rows:rows==[('HOME',1,1)])
     def app_for(frames):
         return SimpleNamespace(_RUN_MUTEX_HANDLE=7,PKG='test',DEVICE='device',POS_BACK=(70,60),

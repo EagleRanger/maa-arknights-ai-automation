@@ -31,7 +31,12 @@ def boundary(app):
     def choose(tip):
         normalized=tip
         try:
-            path=Path(tip['source']['depot']).resolve();path.relative_to(ROOT)
+            from maa_connection_v1 import context, validate_context
+            path=Path(tip['source']['depot']).resolve()
+            c=context()
+            if c:
+                if path!=validate_context(c)/'data/DepotData.json':raise ValueError('不是当前绑定的仓库')
+            else:path.relative_to(ROOT)
             content=path.read_bytes();raw=json.loads(content.decode('utf-8-sig'))
             normalized=completed_sparse_gold(tip,raw)
             if normalized is not tip:

@@ -1,7 +1,7 @@
 {
   "repository": "EagleRanger/maa-arknights-ai-automation",
-  "version": "1.2.8",
-  "build_date": "2026-11-30",
+  "version": "2.0.0",
+  "build_date": "2026-12-14",
   "recommended_entrypoint": "runtime/ark.py",
-  "build_revision": "event-toolbox-gui"
+  "build_revision": "single-chat-upgrade-20261214-v200"
 }

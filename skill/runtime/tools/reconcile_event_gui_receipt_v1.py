@@ -10,7 +10,7 @@ from event_toolbox_gui_v1 import consume_log
 
 
 def file_ocr(path):
-    from local_ocr_v6_small_v3 import reader
+    from local_ocr_v6_small_v2 import reader
     with reader() as engine:rows,_=engine(str(path))
     return [(text,int((box[0][0]+box[2][0])/2),int((box[0][1]+box[2][1])/2)) for box,text,_ in rows or ()]
 

@@ -57,7 +57,10 @@ def discover_event(name, stories, maa_root, now=None):
         return result
     root = Path(maa_root) / 'resource'
     try:
-        tasks = json.loads((root / 'tasks' / 'Stages' / f'{prefix}.json').read_text(encoding='utf-8-sig'))
+        tasks_path = root/'tasks'/'Stages'/f'{prefix}.json'
+        if not tasks_path.is_file():
+            tasks_path = root.parent/'cache/resource/tasks/tasks.json'
+        tasks = json.loads(tasks_path.read_text(encoding='utf-8-sig'))
         overview = json.loads((root / 'Arknights-Tile-Pos' / 'overview.json').read_text(encoding='utf-8-sig'))
         entries = tasks[f'{prefix}-OpenOcr']['text']
         section = tasks[f'{prefix}ChapterTo{prefix}']['text']
@@ -65,10 +68,27 @@ def discover_event(name, stories, maa_root, now=None):
             raise ValueError('MAA活动入口名称/篇章文字未闭环')
         by_code = {}
         tutorials = {}
+        anchors={s.get('stage') for s in story.get('stages',[]) if isinstance(s,dict)
+                 and re.fullmatch(re.escape(prefix)+r'-[1-9]\d*',str(s.get('stage','')))}
+        def family(row):
+            parts=str(row.get('levelId','')).split('/')
+            return parts[1] if len(parts)>=3 and parts[0]=='activities' and parts[1] else None
+        families=[{family(r) for r in overview.values() if r.get('code')==code} for code in anchors]
+        shared=set.intersection(*families) if families else set()
+        selected_family=next(iter(shared)) if len(shared)==1 and None not in shared else None
+        # The launcher can have fresh hot tasks and a stale static tile pack.
+        # Do not turn that mixed installation into an executable past event.
+        missing_anchors=sorted(code for code in anchors if not any(r.get('code')==code for r in overview.values()))
+        if missing_anchors:
+            raise ValueError('MAA路线已匹配但地图资源未同步：' + '、'.join(missing_anchors))
+        if prefix=='DS' and normalized=='星星不愿入睡' and selected_family!='act56side':
+            raise ValueError('地图资源未唯一对应本期星星不愿入睡，不能使用历史 DS 关卡')
         for row in overview.values():
             code = str(row.get('code', ''))
             is_tutorial = bool(re.fullmatch(re.escape(prefix) + r'-TR-[1-9]\d*', code))
             if not is_tutorial and not re.fullmatch(re.escape(prefix) + r'-[1-9]\d*', code):
+                continue
+            if selected_family and family(row)!=selected_family:
                 continue
             internal = row.get('stageId')
             filename = row.get('filename', '')
@@ -83,6 +103,8 @@ def discover_event(name, stories, maa_root, now=None):
             destination[code] = {'display': code, 'internal': internal, 'modes': ['normal']}
         if not by_code:
             raise ValueError('MAA未提供可确认的普通战斗地图')
+        if anchors - by_code.keys():
+            raise ValueError('当前活动地图缺少日历所列关卡：'+'、'.join(sorted(anchors-by_code.keys())))
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         result['_discovery_reason'] = str(exc)
         return result
@@ -106,6 +128,11 @@ def discover_event(name, stories, maa_root, now=None):
     if prefix == 'SR':
         # 2026-09-05实机：旅行计划的一键领取后货币170→320、前三关待领消失。
         result['task_keywords'] = ['旅行计划']
+    if prefix=='DS' and normalized=='星星不愿入睡' and selected_family=='act56side':
+        result['task_keywords']=['白日梦集']
+        if 'DS-TR-1' in tutorials and 'DS-1' in by_code:
+            result['prerequisite_stages']=[dict(tutorials['DS-TR-1'],before='DS-1',kind='tutorial')]
+            result['manual_prerequisites']=list(result['prerequisite_stages'])
     return result
 
 

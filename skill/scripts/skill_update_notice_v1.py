@@ -143,6 +143,19 @@ def queued(state_path, result, *, now=None):
         pass
 
 
+def decorate(payload, skill_root, state_path, checker=None):
+    """One optional footer; never edit the underlying business receipt."""
+    try:
+        result=(checker or check)(skill_root,state_path)
+        if result.get('notice'):
+            payload=deepcopy(payload)
+            payload['message']+='\n\n—— Skill 更新提示（不影响今日结果）——\n'+result['notice']
+            return payload,result
+    except Exception:
+        pass
+    return payload,None
+
+
 @contextmanager
 def presentation_boundary(runtime, skill_root, state_path, *, checker=check):
     """Append to the existing final popup; do not change reports or outcomes.
@@ -156,13 +169,7 @@ def presentation_boundary(runtime, skill_root, state_path, *, checker=check):
         result = None
         if (Path(path).resolve() == expected and isinstance(payload, dict)
                 and isinstance(payload.get("message"), str)):
-            try:
-                result = checker(skill_root, state_path)
-                if result.get("notice"):
-                    payload = deepcopy(payload)
-                    payload["message"] += "\n\n—— Skill 更新提示（不影响今日结果）——\n" + result["notice"]
-            except Exception:
-                result = None
+            payload,result=decorate(payload,skill_root,state_path,checker)
         value = original(path, payload)
         if result and result.get("notice"):
             try:

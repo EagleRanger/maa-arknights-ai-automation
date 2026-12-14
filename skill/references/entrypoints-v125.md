@@ -18,8 +18,8 @@ python ark.py plan daily --inputs 日常.json
 python ark.py run daily --inputs 日常.json
 ```
 
-自选日常按数组顺序执行；可用选项以 `describe daily` 的 selectable_modules 为准。仅查看干员模组无需指定干员；点名和入队不是一件事，见[模组示例](operator-and-voucher-interfaces.md)。`run daily` 不带参数才是默认日常。
+自选日常按数组顺序执行；可用选项以 `describe daily` 的 selectable_modules 为准。不带参数沿本人已保存的日常，没有自选才用发布默认链。`--inputs` 只替换本轮。仅查看干员模组无需指定干员；点名和入队见[模组示例](operator-and-voucher-interfaces.md)。
 
-已有模块会话用 `python ark.py status --output 原输出目录`；接续用 `resume --output 原输出目录 --check-only` 先读脚本的判断。明确追加另一目标用 `continue 目标 --output 原输出目录`；需要结束时用 `finish --output 原输出目录`。不要把这些命令当作每项必走的步骤。
+已有模块会话用 `python ark.py status --output 原目录`；执行中可加 `--wait 45` 等下一次需要决策，不取新图。短回执的 `last` 只代表最近一项，全量明细在 `receipt.json`；需展开步骤才用 `status --details`。追加目标用 `continue 目标 --output 原目录`，收尾用 `finish --output 原目录`，不是每项必走一遍。
 
 更多例子：[模块如何组合](modular-architecture.md) · [日常与单项](workflows.md) · [只领奖或加点](progress-modules.md)。

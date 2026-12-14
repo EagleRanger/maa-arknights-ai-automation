@@ -38,6 +38,28 @@ def line_items(app,path,rect,scale=2):
     return [(str(text),(a+c)/2,(b+d)/2) for text,score in rows if float(score)>=.5]
 
 
+def credit_return(port,path,items):
+    """Only the credit shelf and a real MAA QuickSwitch control, never a purchase."""
+    tabs={'信用交易所','凭证交易所','家具商店','源石交易所'}
+    if not tabs<={str(t).strip() for t,x,y in items if 105<y<205}:return None
+    if not any(t=='已领取' and x>1250 and y<110 for t,x,y in items):return None
+    if any(any(s in str(t) for s in ('确认购买','取消','确认兑换','确定','获得物资','是否购买'))
+           for t,x,y in items if 220<y<1040):return None
+    root=getattr(getattr(port,'runtime',None),'_maa_install_root',None)
+    if not callable(root):return None
+    from pathlib import Path
+    import cv2,numpy as np
+    try:
+        src=cv2.imdecode(np.fromfile(str(path),np.uint8),1)
+        dst=Path(root())/'resource/template/QuickSwitch/Menu.png'
+        tmpl=cv2.imdecode(np.fromfile(str(dst),np.uint8),1)
+        if src is None or src.shape[:2]!=(1080,1920) or tmpl is None or tmpl.std()<5:return None
+        roi=cv2.resize(src,(1280,720),interpolation=cv2.INTER_AREA)[:95,180:385]
+        _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(roi,tmpl,cv2.TM_CCOEFF_NORMED))
+        if score>=.94:return round((180+x+tmpl.shape[1]/2)*1.5),round((y+tmpl.shape[0]/2)*1.5)
+    except (cv2.error,OSError,ValueError,TypeError):return None
+
+
 def tolerant_read(self,tag):
     """Unknown is re-observed, not an immediate terminal signal or new click."""
     paths=[];unknown=0
@@ -46,6 +68,9 @@ def tolerant_read(self,tag):
         if at.tzinfo is None or not 0<=(self.port.now()-at).total_seconds()<=5:
             raise ValueError('stale capture')
         values=tuple(self.port.ocr(path));kind,positions=self.classify(values)
+        if kind=='unknown' and any(t.source=='credit_shelf' for t in getattr(self,'transitions',())):
+            menu=credit_return(self.port,path,values)
+            if menu:kind,positions='credit_shelf',{'menu':menu}
         paths.append(str(path));frame=vision.Frame(str(path),at,values,kind,positions or {})
         if kind not in ('unknown','transition'):return frame,tuple(paths)
         if kind=='unknown':
@@ -84,7 +109,9 @@ def boundary(app):
     def recover():
         if app._maa_task_queue_running() is not False:return original_recover()
         port=vision.RuntimeVisionPort(app,lambda:bool(app._RUN_MUTEX_HANDLE))
-        reader=vision.Vision(port,classify,vision.existing_home_transitions(),max_frames=3)
+        credit=vision.Transition('credit_shelf','quick_nav',lambda p,f:p.tap(*f.positions['menu']),
+                                 lambda f:'menu' in f.positions)
+        reader=vision.Vision(port,classify,vision.existing_home_transitions()+(credit,),max_frames=3)
         proof=reader.reach('home')
         if proof.status=='succeeded':return True
         wait=getattr(app,'_startup_ai_wait',None)

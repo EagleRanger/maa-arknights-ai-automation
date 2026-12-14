@@ -20,12 +20,14 @@ RESOURCE_MODULES = (
 )
 
 
-def preflight(root=portable.PORTABLE_ROOT):
+def preflight(root=None):
     result = portable.preflight(root)
     root = Path(result["root"])
     tasks = root / "resource/tasks/tasks.json"
     if not tasks.is_file():
         raise RuntimeError("portable MAA tasks.json missing")
+    if result.get('route')=='installed':
+        return {**result,'tasks_writable':False,'tasks_path':str(tasks)}
     probe = tasks.parent / (".codex-write-probe-" + uuid4().hex)
     try:
         with probe.open("x", encoding="utf-8") as stream:
@@ -36,9 +38,9 @@ def preflight(root=portable.PORTABLE_ROOT):
 
 
 @contextmanager
-def resource_paths(root=portable.PORTABLE_ROOT):
-    root = Path(root).resolve()
-    root.relative_to(portable.ROOT)
+def resource_paths(root=None):
+    from maa_connection_v1 import writable_root
+    root = writable_root(portable.active_root() if root is None else root,portable.ROOT)
     tasks = root / "resource/tasks/tasks.json"
     config = root / "config/gui.new.json"
     originals = []

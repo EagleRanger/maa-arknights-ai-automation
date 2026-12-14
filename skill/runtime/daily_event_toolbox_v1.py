@@ -137,7 +137,10 @@ def prepare_packet(install,event_name,now,maa_version,run_id,account_id=None,*,c
              else install/'resource/tasks/Stages/base.json')
         digest=sha256()
         for content in (str(maa_version).encode(),task['window_end'].encode(),
-                        path.read_bytes(),src.read_bytes() if src.is_file() else b'',
+                        # The shop's actual calendar inputs (including stock_epoch and closing
+                        # time) are already in task. News from other events isn't a new shop.
+                        (json.dumps(['event-store-v2',client,event_name],ensure_ascii=False).encode()
+                         if task['kind']=='event_store' else path.read_bytes()),src.read_bytes() if src.is_file() else b'',
                         json.dumps(task,sort_keys=True).encode(),Path(__file__).read_bytes(),
                         Path(__file__).with_name('event_toolbox_gui_v1.py').read_bytes(),
                 Path(__file__).with_name('tools').joinpath('maa_gui_control_v1.py').read_bytes(),
@@ -153,7 +156,7 @@ def prepare_packet(install,event_name,now,maa_version,run_id,account_id=None,*,c
                 tested_sources={n:sha256((code_root/n).read_bytes()).hexdigest() for n in fixed_sources},
                 account_scope=account_scope,
                 calendar_sha256=sha256(path.read_bytes()).hexdigest(),
-                next='原执行对话在活动页核对 MAA 提示并使用官方 GUI，小游戏→补领活动奖励→活动商店；不重放关卡。')
+                next='当前 AI 在活动页核对 MAA 提示并使用官方 GUI，小游戏→补领活动奖励→活动商店；不重放关卡。')
 
 
 def stage(app,run_id):

@@ -28,6 +28,10 @@ def label_hits(rows,label):
     return sorted(hits)
 
 
+def corner_balances(rows):
+    return [int(key(t)) for t,x,y in rows if 1600<=x<=1920 and 0<=y<=145 and re.fullmatch(r'\+?\d{1,8}',key(t))]
+
+
 def page_ready(task,rows):
     labels=[r[0] for r in rows]
     if task['kind']=='side':
@@ -52,8 +56,13 @@ def page_ready(task,rows):
     if end.tzinfo is None:return False
     minute=(end-timedelta(seconds=1)).strftime('%Y/%m/%d%H:%M')
     titles=label_hits(rows,shop['name'])
-    balance=[t for t,x,y in rows if x>=1600 and 0<=y<=145 and re.fullmatch(r'\d{1,8}',t)]
-    banner=any(x>=900 and y<=170 for x,y in titles) and any(x<900 and 175<=y<=325 for x,y in titles)
+    balance=corner_balances(rows)
+    # A reviewed English banner is *additional* evidence, never a substitute
+    # for the Chinese shop tab, exact season/date, finite stock or unique balance.
+    aliases={key(v) for v in shop.get('header_aliases',[]) if isinstance(v,str) and v.strip()}
+    header=any(x>=900 and y<=170 for x,y in titles) or any(
+        key(t) in aliases and 900<=x<=1510 and 95<=y<=218 for t,x,y in rows)
+    banner=header and any(x<900 and 175<=y<=325 for x,y in titles)
     expiry=any('关闭时间' in t and minute in t and x>=900 and y<=325 for t,x,y in rows)
     return bool(banner and expiry and len(balance)==1)
 
@@ -179,8 +188,9 @@ def attempt(app,folder,event,task):
     before=navigate(app,folder,event,task)
     if not before:return dict(status='needs_review',detail='指定游戏起始页/货币未核实；未提交')
     if task['kind']=='event_store':
-        corners=[str(w).strip() for w,x,y in before.get('items',[]) if x>1600 and y<145 and str(w).strip().isdigit()]
-        if corners==['0']:return dict(status='no_event_currency',submitted=False,before=before['screenshot'],whole_store_empty=False)
+        corners=corner_balances(before.get('items',[]))
+        if len(corners)!=1:return dict(status='balance_unverified',submitted=False,before=before['screenshot'])
+        if corners==[0]:return dict(status='no_event_currency',submitted=False,before=before['screenshot'],whole_store_empty=False)
     data=dict(status='prepared',item=task['gui_item'],node=task['id'],before=before['screenshot'],submitted=False)
     def reserve(pid):
         # Atomic with respect to a second caller; reserve BEFORE the external click.

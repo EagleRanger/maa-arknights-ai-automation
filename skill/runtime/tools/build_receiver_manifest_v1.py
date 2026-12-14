@@ -11,13 +11,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ADDITIONS = ('startup_transition_v1.py','battle_incident_v1.py','tools/battle_review_v1.py','stronghold_badges_trial_v1.py','operator_module_queue_v1.py','scan_retry_v1.py','poll_frames_v1.py','paradox_simulation_v1.py','tests/test_receiver_paradox_v1.py','ark.py', 'arknights_auto.py', 'receiver_setup_v1.py', 'receiver_catalog_v1.py',
     'receiver_operations_v1.py', 'receiver_session_v1.py', 'receiver_goals_v1.py',
+    'maa_mainline_index_v1.py', 'tests/test_maa_mainline_index_v1.py', 'tests/test_startup_sync_v1.py',
+    'tests/test_event_route_hot_resource_v1.py','ark_modules/stage_proof.py',
+    'receiver_store_followup_v1.py','tests/test_receiver_remaining_v1.py','maa_queue_submit_v2.py',
+    'receiver_context_v1.py','tests/test_single_chat_v1.py','receiver_habits_v2.py','tests/test_receiver_habits_v2.py','upgrade_bases_v2.json',
     'daily_execution_vector_v1.py','module_mission_supply_v1.py','module_mission_energy_v1.py','tests/test_receiver_execution_evidence_v127.py',
     'receiver_sss_formation_v1.py', 'config/receiver_profile.example.json',
     'tests/test_receiver_entry_v1.py', 'tests/probe_receiver_assembly_v1.py',
     'tests/test_direct_v6_ocr_v1.py','tests/test_receiver_maa_release_gates.py',
     'daily_event_toolbox_v1.py','event_toolbox_gui_v1.py','event_shop_settlement_v1.py','tools/maa_gui_control_v1.py',
     'tools/review_event_toolbox_effect_v1.py','tools/reconcile_event_gui_receipt_v1.py','config/event_toolbox_profiles.json',
-    'tools/build_receiver_manifest_v1.py')
+    'tools/build_receiver_manifest_v1.py','mumu_install_v1.py','terminal_affairs_v1.py',
+    'tools/install_bili_client_update_v1.py','tools/download_bili_apk_v1.py','tests/test_receiver_first_boot_v1.py',
+    'ark_window_style.py','ark_window_style.ps1','visible_window_v1.py',
+    'tests/test_receiver_supervision_v1.py','tools/chat_screenshot_preview.py',
+    'receiver_onboard_v1.py','tests/test_receiver_onboard_v1.py','receiver_upgrade_v1.py','tests/test_receiver_upgrade_v1.py',
+    'base_todo_signal_v1.py','operation_collection_v1.py','operator_batch_recovery_v1.py','tests/test_batch_signal_v1.py')
 
 
 def build(root=ROOT):
@@ -30,11 +39,18 @@ def build(root=ROOT):
         'module_target_flow_v1.py','module_mission_recipe_v1.py','operator_threshold_v1.py','paradox_batch_v1.py',
         'operator_account_progress_v1.py','workshop_materials_v1.py','dualchip_mfg_v1.py','promotion_material_supply_v1.py',
         'operator_roster_cursor_v1.py','tests/test_operator_roster_cursor_v1.py',
-        'operator_roster_page_v1.py',
+        'operator_roster_page_v1.py','executor_result_notice_v1.py','executor_turn_end_v1.py','starlight_store_route_v1.py','event_store_review_v1.py','feature_frame_brief_v1.py',
         'tests/test_operator_account_progress_v1.py','tests/test_workshop_materials_v1.py','tests/test_dualchip_mfg_v1.py','tests/test_promotion_material_supply_v1.py',
         'tests/test_receiver_box_inventory_v1.py','tests/test_module_target_flow_v1.py',
         'tests/test_module_mission_recipe_v1.py','tests/test_operator_threshold_public_v1.py','tests/test_paradox_batch_v1.py',
         'operator_named_locator_retry_v1.py','tests/test_operator_named_locator_retry_v1.py'}
+    # The project adapter belongs only to the managed local installation.
+    names.update({'maa_disconnect_v1.py','maa_offline_shift_v1.py','tests/test_maa_disconnect_v1.py',
+                  'tests/test_maa_offline_shift.py','tests/test_maa_update_dialog_bound.py'})
+    names.update({'owned_app_exit_v1.py','starlight_store_close_v1.py','daily_base_trade_first_v1.py',
+                  'roguelike_growth_nodes_v2.py','blackflow_visual_v1.py','tests/test_latest_store_exit.py'})
+    names.discard('receiver_project_route_v1.py')
+    names.discard('event_attention_dispatch.py')
     rows = []
     for name in sorted(names):
         source = (root / name).resolve()

@@ -6,7 +6,7 @@ legacy module without rebinding. No game action occurs during binding.
 """
 from pathlib import Path
 import json
-from maa_portable_runtime_v1 import PORTABLE_ROOT, bind
+from maa_portable_runtime_v1 import active_root, bind
 
 
 def sync_device(module):
@@ -31,7 +31,7 @@ def runtime(module=None):
     if module is None:
         import arknights_auto as module
     proof = bind(module)
-    expected = Path(PORTABLE_ROOT).resolve()
+    expected = active_root().resolve()
     if Path(module.MAA_ROOT).resolve() != expected:
         raise RuntimeError("VEC portable runtime binding did not apply")
     if Path(module.MAA_PATH).resolve() != expected / "MAA.exe":

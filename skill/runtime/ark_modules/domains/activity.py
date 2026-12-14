@@ -5,6 +5,8 @@ from ..runtime_session import blocked
 
 
 def stage(session, inputs, context, previous, operation):
+    if inputs.get('copilot_policy') is not None:
+        return blocked('此接收入口不支持固定作业；不丢弃指定条件改打默认作业')
     event = session.event(inputs)
     if not event: return blocked('本期活动未绑定已验目录')
     name, layer = inputs['stage'], inputs['layer']
@@ -17,8 +19,25 @@ def stage(session, inputs, context, previous, operation):
     matches = [s for s in session.app._event_execution_stages(event) if s.get('display') == name]
     if len(matches) != 1 or layer not in session.app._event_stage_modes(event, matches[0]):
         return blocked('关卡或层次不在当前已验目录')
-    raw = session.app.clear_event_stage(event, matches[0], mode=layer)
+    from event_layout_cooperation_v1 import ACTIVE
+    token = ACTIVE.set(event)
+    from ..stage_proof import observe, retain
+    try:
+        with observe(session.app,event,matches[0],layer) as proof:
+            raw = session.app.clear_event_stage(event, matches[0], mode=layer,
+                max_attempts=getattr(session.app,'_PUBLIC_TASK_MAX_ATTEMPTS',5))
+    finally:
+        ACTIVE.reset(token)
     if not session.queue_idle(): return Result('unknown', '本关仍在任务内，未抢控验证')
+    if raw is True and proof and session.owns_control(context.owner):
+        paths=retain(proof,session.output)
+        if paths:
+            return Result('succeeded','本场结算与同关同层详情已核实，复用两张原图',paths,
+                dict(stage=name,layer=layer,worker_return=True,
+                     source='same_stage_call',internal=matches[0]['internal'],run_id=context.run_id))
+    if raw in ('navigation_unverified','timeout','completed_sync_blocked','completed_dialogue_unverified'):
+        return Result('unknown','战后页面待执行AI接回，未重复导航或开战',
+                      data={'stage':name,'layer':layer,'worker_return':raw})
     if layer == 'challenge':
         clear = session.app.verify_event_challenge_cleared(event, name) is True
     else:
@@ -31,12 +50,52 @@ def stage(session, inputs, context, previous, operation):
 def rewards(session, inputs, context, previous, operation):
     event = session.event(inputs)
     if not event: return blocked('活动奖励目录未确认')
+    if event and event.get('_source')=='act46sre + current MAA SSReopen-OS + local tiles':
+        app=session.app
+        ok=app.claim_event_task_rewards(event)
+        row=deepcopy((app._RUN_SUMMARY.get('event') or {}).get('task_rewards') or {})
+        if not session.queue_idle():return Result('unknown','活动领奖队列未空闲，未追加操作',data=row)
+        frame=app.shot('os_rerun_reward_view'); text=app.ocr_text(frame)
+        visible=(ok is True and row.get('status')=='completed' and '神谕谜题' in text
+                 and not any(word in text for word in ('待领取','一键领取','领取全部','全部领取')))
+        return Result('succeeded' if visible else 'partial','当前任务视区已处理；未见区域不推断已领' if visible
+                      else '活动任务页回读未闭环，不补写领奖', (str(frame),),row)
+    if event.get('stage_prefix')=='TL':
+        raw=session.app.claim_event_task_rewards(event)
+        row=deepcopy((session.app._RUN_SUMMARY.get('event') or {}).get('task_rewards') or {})
+        visits=row.get('tl_visits') or []
+        evidence=tuple((visits[-1] if visits else {}).get('evidence') or ())
+        ok=(raw is True and len(evidence)>=2 and row.get('status') in ('completed','verified_no_claimable'))
+        if row.get('status')=='completed':ok=ok and row.get('tl_verified_claims',0)>0
+        return Result('succeeded' if ok else 'partial',row.get('detail','本期活动奖励核验'),evidence,row)
     if event.get('stage_prefix') == 'YW':
         from ..event_rewards import claim_yw
         return claim_yw(session.app, event)
-    session.app.claim_event_task_rewards(event)
+    # The native checker already reads two final visible task frames. Retain
+    # these same reads rather than visiting the page again for the module.
+    from pathlib import Path
+    import re
+    from collections import deque
+    from unittest.mock import patch
+    from scan_retry_v1 import norm
+    frames=deque(maxlen=2)
+    app=session.app
+    original=app.ocr
+    def observed(path,*args,**kw):
+        items=original(path,*args,**kw)
+        if re.match(r'^event_task_claim_\d+(?:_|\.)',Path(path).name):
+            labels={norm(t).strip('*＊+·') for t,x,y in items}
+            prefix=norm(event.get('stage_prefix') or '')
+            known=any(norm(k) in labels for k in event.get('task_keywords',[]) if k) and (
+                {'REQUIREMENT','REWARDS'}<=labels or bool(prefix and any('通关'+prefix+'-' in t for t in labels)))
+            clean=known and not any('待领取' in t or t in {'领取','领取奖励','一键领取','全部领取','领取全部'} for t in labels)
+            frames.append((str(path),clean))
+        return items
+    with patch.object(app,'ocr',observed):raw=app.claim_event_task_rewards(event)
     row = deepcopy((session.app._RUN_SUMMARY.get('event') or {}).get('task_rewards') or {})
-    ok = row.get('status') in ('claimed_verified', 'all_claimed_verified', 'no_claimable_rewards_verified')
+    if raw is True and row.get('status')=='completed' and len({p for p,_ in frames})==2 and all(ok for _,ok in frames):
+        return Result('succeeded','本次任务视区已核，不推断其他页面',tuple(p for p,_ in frames),dict(row,scope='visible_tasks'))
+    ok = raw is True and row.get('status') in ('claimed_verified', 'all_claimed_verified', 'no_claimable_rewards_verified')
     proof = row.get('evidence')
     return Result('succeeded' if ok and proof else 'partial', '活动奖励领取已核验' if ok and proof else '活动奖励仍待核验',
                   (str(proof),) if proof else (), row)

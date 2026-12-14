@@ -46,6 +46,9 @@ def chain(session, inputs, context, previous, task):
 
 def extra(session, inputs, context, previous, task):
     app, out = session.app, session.output / (str(session.sequence) + '-' + task)
+    if task == 'activity.finite_store':
+        from receiver_store_followup_v1 import run
+        return run(session,inputs,context,previous)
     if task in ('goal.event', 'goal.event_farm', 'goal.activity_rewards'):
         event = session.event(inputs) if inputs.get('event') else app.get_active_event()
         if task == 'goal.activity_rewards':
@@ -58,7 +61,8 @@ def extra(session, inputs, context, previous, task):
         if not isinstance(event, dict) or not event.get('name'):
             return structured(session, task, dict(status='active_event_requires_ai', observed_event=event))
         session.events[event['name']] = event
-        app.ACTIVE_EVENTS.insert(0, event)
+        if not app.ACTIVE_EVENTS or app.ACTIVE_EVENTS[0] is not event:
+            app.ACTIVE_EVENTS.insert(0, event)
         selected = dict(inputs, event=event['name'])
         if task == 'goal.event_farm':
             return session.execute('activity.farm', selected, context)
@@ -149,11 +153,8 @@ def extra(session, inputs, context, previous, task):
             next_action='同一执行AI核当前红票商品报价后调用内部submit/verify，不另开宿主或重买未知提交')
         return structured(session, task, row)
     if task == 'resource.farm':
-        if type(inputs['times']) is not int or not 1 <= inputs['times'] <= 999:
-            raise ValueError('times 必须为明确的1到999次，不自动改成刷光理智')
-        value = app.mode_resource(stage_code=inputs['stage'], times=inputs['times'])
-        return structured(session, task, dict(status='native_returned_requires_settlement', result=value,
-            actual_summary=app._RUN_SUMMARY.get('resource'), requested_times=inputs['times']))
+        from ark_modules.domains.farming import limited_resource
+        return limited_resource(session,inputs)
     if task == 'sss.formation':
         job = json.loads(Path(inputs['job']).read_text(encoding='utf-8-sig'))
         region = inputs['region']
@@ -254,44 +255,6 @@ def _binding(task):
     if task == 'operator.paradox':
         from paradox_batch_v1 import batch_module
         return Operation(task, 'operators', 'paradox', ('_maa_install_root','ocr','tap','wait','_fetch_prts_json')), batch_module
-    if task == 'mainline.stage':
-        def mainline(session, inputs, context, previous, operation):
-            from copy import deepcopy
-            app = session.app
-            chapter = app._stage_chapter(inputs['stage'])
-            if inputs['layer'] != 'normal' or not chapter or chapter >= 10:
-                return Result('blocked', '此入口尚未接入该章节的精确难度切换与核验，不以默认难度替代')
-            raw = app.mode_mainline(target_stage=inputs['stage'], target_max_attempts=inputs['max_attempts'])
-            row = deepcopy(app._RUN_SUMMARY.get('mainline') or {})
-            verified = (raw is True and row.get('starting_target') == inputs['stage']
-                        and row.get('targeted') is True and row.get('status') == 'completed'
-                        and app._maa_task_queue_running() is False
-                        and app.verify_stage_cleared(chapter, inputs['stage']) == (True, True))
-            evidence = str(app.shot('receiver_mainline_target_result'))
-            row.update(target=inputs['stage'], layer=inputs['layer'], game_clear_verified=verified,
-                       evidence=evidence, worker_return=raw,
-                       marker_verification=deepcopy(getattr(app, '_LAST_STAGE_MARKER_VERIFICATION', {})))
-            return Result('succeeded' if verified else 'partial',
-                          '点名普通主线已按新图核验完美' if verified else '主线未完美或缺实际核验，保留待办',
-                          (evidence,), row)
-        return BUSINESS[task], mainline
-    """Resolve lazily: listing/validation never imports a GUI/game engine."""
-    if task == 'activity.rewards':
-        def rewards(session, inputs, context, previous, operation):
-            from copy import deepcopy
-            from ark_modules.domains.activity import rewards as original
-            event = session.event(inputs)
-            if not event or event.get('stage_prefix') != 'TL':
-                return original(session, inputs, context, previous, operation)
-            raw = session.app.claim_event_task_rewards(event)
-            row = deepcopy((session.app._RUN_SUMMARY.get('event') or {}).get('task_rewards') or {})
-            visits = row.get('tl_visits') or []
-            evidence = tuple((visits[-1] if visits else {}).get('evidence') or ())
-            ok = raw is True and len(evidence) >= 2 and row.get('status') in ('completed', 'verified_no_claimable')
-            if row.get('status') == 'completed':
-                ok = ok and row.get('tl_verified_claims', 0) > 0
-            return Result('succeeded' if ok else 'partial', row.get('detail', '本期奖励真实结果核验'), evidence, row)
-        return BUSINESS[task], rewards
     if task in BUSINESS and task not in ('base.rooms', 'long.roguelike', 'long.reclamation', 'resource.farm'):
         spec = BUSINESS[task]
         return spec, spec.bind()
@@ -301,20 +264,12 @@ def _binding(task):
     if task == 'daily.collect':
         old = BUSINESS['daily.exit_tail']
         def collect(session, inputs, context, previous, operation):
-            # Each explicit new collection has its own path. Do not reuse an
-            # old end-of-day cache after a later user-added operation.
-            from ark_modules.exit_tail import ExitTail
-            from daily_base_notifications_v3 import collect as notifications
-            worker = ExitTail(session.app, session.output / ('collect-' + str(session.sequence)),
-                context, owns_control=session.owns_control, clock=session.now)
-            first = worker.collect(('Infrast', 'Recruit'), 'collections')
-            note = notifications(session.app) if worker.available() else {'complete': False}
-            award = worker.collect(('Award',), 'award') if worker.available() else Result('blocked', '队列仍忙')
-            ok = first.status == award.status == 'succeeded' and note.get('complete') is True
-            return Result('succeeded' if ok else 'partial', '只补新待办，不轮班、不用无人机、不刷关',
-                tuple(dict.fromkeys([*first.evidence, *award.evidence])),
-                dict(collection=asdict(first), notifications=note, award=asdict(award),
-                     daily_full_replayed=False, drone_spent=False, battle_dispatched=False))
+            from operation_collection_v1 import collect as collect_after
+            epoch=getattr(session,'collection_epoch',None) or ('collect-'+str(session.sequence))
+            row=collect_after(session.app,session.output,context,epoch,owns_control=session.owns_control,clock=session.now)
+            path=session.output/'after_operation'/epoch/'result.json'
+            return Result(row['status'],'按本轮角标收基建待办；已核其他子项不重复，不刷关',
+                          (str(path),) if path.is_file() else (),row)
         return Operation(task, 'daily', 'exit_tail', old.required), collect
     if task in CHAINS:
         return Operation(task, 'daily', 'chain', BUSINESS['daily.final'].required), chain
@@ -334,6 +289,13 @@ class Session(RuntimeSession):
 
 def session_tool(task, out, inputs):
     """Existing quote helpers submit to THIS owner, never start another one."""
+    import json
+    from pathlib import Path
+    state=json.loads((Path(out)/'receipt.json').read_text(encoding='utf-8'))
+    if task!='vouchers.red.verify' and 'current_frame_seq' in state and (
+        state.get('in_flight') or not state.get('frames') or
+        state['frames'][-1].get('seq')!=state['current_frame_seq'] or state['current_frame_seq'] is None):
+        raise ValueError('报价页没有当前有效帧；先用原会话观察，不提交或生成支付意向')
     if task == 'operator.module.unlock':
         from tools.module_unlock_trial import run
         return run(out)

@@ -63,6 +63,24 @@ class ReceiptStore:
         temporary.replace(self.path)
 
 
+def batch_disposition(result):
+    """Only explicit pre-action facts or verified effects can be skipped safely."""
+    data=(result.get('data') if isinstance(result,dict) else result.data) or {}
+    status=result.get('status') if isinstance(result,dict) else result.status
+    if status in ('unknown','interrupted') or data.get('needs_reconciliation') is True or data.get('next')=='reconcile_effect':
+        return 'reconcile_effect'
+    if data.get('next')=='recover_current_page':return 'recover_current_page'
+    if data.get('before_action') is True or data.get('next')=='continue_independent':return 'continue_independent'
+    return 'record_result'
+
+
+def meets_dependency(row):
+    if row is None:return False
+    if not isinstance(row,dict):row=asdict(row)
+    return bool(row.get('evidence')) and (row.get('status')=='succeeded' or
+        row.get('status')=='skipped' and (row.get('data') or {}).get('skip_verified') is True)
+
+
 class Dispatcher:
     """Only named steps run. No fallback, daily main(), popup or game cleanup."""
     def __init__(self, modules: Mapping[str, Module]):
@@ -85,22 +103,32 @@ class Dispatcher:
         if receipt is not None and receipt.get("plan_sha256") != fingerprint:
             raise ValueError("receipt belongs to a different task plan; do not reuse it")
         receipt = receipt or {"schema_version": 1, "plan_sha256": fingerprint, "steps": {}}
-        results = {}
+        results = {};uncertain=None
         for step in steps:
             module = self.modules[step.module]
             old = receipt["steps"].get(step.key)
+            if uncertain is not None and not (old and old['status']=='succeeded' and not module.read_only):
+                result=Result('blocked','前项需要接回或对账，本项未启动',data={'before_action':True,'blocked_by':uncertain})
+                results[step.key]=result
+                if on_result:on_result(step.key,result)
+                continue
             if old and not module.read_only and old["status"] != "blocked":
                 # A previous success is preserved as historical execution. All
                 # uncertain mutations require reconciliation, never auto-retry.
                 if old["status"] == "succeeded":
                     result = Result("succeeded", old["detail"], tuple(old["evidence"]),
                                     dict(old.get("data", {}), reused_previous_effect=True))
+                elif old['status']=='skipped' and meets_dependency(old):
+                    result=Result('skipped',old['detail'],tuple(old['evidence']),dict(old['data'],reused_previous_effect=True))
+                elif old['status'] in ('failed','partial') and batch_disposition(old)=='continue_independent':
+                    result=Result(old['status'],old['detail'],tuple(old.get('evidence',())),old.get('data') or {})
                 else:
                     result = Result("unknown", "上次执行结果待对账，未重复操作", data={"previous": old})
                 results[step.key] = result
+                if batch_disposition(result) in ('reconcile_effect','recover_current_page'):uncertain=step.key
                 if on_result: on_result(step.key, result)
                 continue
-            if any(results[key].status != "succeeded" for key in step.requires):
+            if any(not meets_dependency(results[key]) for key in step.requires):
                 result = Result("skipped", "依赖任务尚未完成，本项未执行")
                 # An unattempted dependency skip is not a mutation receipt.
                 results[step.key] = result
@@ -124,6 +152,7 @@ class Dispatcher:
                 result = Result("failed" if module.read_only else "unknown",
                                 type(exc).__name__ + ": " + str(exc))
             results[step.key] = result
+            if batch_disposition(result) in ('reconcile_effect','recover_current_page'):uncertain=step.key
             if on_result: on_result(step.key, result)
             receipt["steps"][step.key] = asdict(result)
             if store:

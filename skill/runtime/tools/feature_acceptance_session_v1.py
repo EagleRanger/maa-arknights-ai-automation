@@ -38,7 +38,8 @@ def main():
     def capture(tag):
         row=frame(app,out/'frames',str(len(data['frames'])+1)+'-'+tag)
         row.update(seq=len(data['frames'])+1,path=row['screenshot']);data['frames'].append(row);sink.save(data)
-        print('ARK_FEATURE_FRAME '+json.dumps(dict(seq=row['seq'],path=row['path']),ensure_ascii=False),flush=True)
+        from feature_frame_brief_v1 import brief
+        print('ARK_FEATURE_FRAME '+json.dumps(brief(out,data),ensure_ascii=False),flush=True)
     prepare(app);owner=EnvironmentOwner(app,owner='explicit-feature-validation',clock=time.time,deadline=time.time()+3600)
     try:
         owner.acquire()

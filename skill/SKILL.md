@@ -5,13 +5,30 @@ description: 在 Windows 上用 MAA 和安卓模拟器运行明日方舟日常�
 
 # 明日方舟自动化
 
-在 `runtime` 目录用接收方配置的 Python 运行 `ark.py`。以玩家这次要求为准。只点名一个目标，就不带出整个队列或整日日常。不要把活动材料改成芯片，不用计划以外的药剂、源石或兑换预算。
+**一个对话就能用。** 当前 AI 负责理解目标、运行、接回异常和报告结果。脚本与 MAA 负责操作游戏。无须第二个对话、作者工程或跨聊天工具。不把玩家的截图、账号或日志发给其他人。
 
-- **首次使用**：按[安装与配置](references/receiver-integration.md)绑定本机模拟器、游戏账号和 MAA；`python ark.py check --task daily --probe` 只检查，不开游戏。只用单项时，把 daily 换成该目标。
-- **选择任务**：`python ark.py list` 看玩家目标，`describe 目标` 看选项。`plan 目标` 预览要执行的对象；确认与请求一致后，用同样参数运行 `run 目标`。只做指定玩法，不把“没找到作业”当作开新任务的理由。自由组合日常见[功能表](references/capability-map.md)。
-- **盘点模组与悖论**：`python ark.py run module --action inspect` 用 MAA 干员 Box 和本服模组总表盘点；不消费。玩家说“清完未通过的悖论”用 `python ark.py run paradox --all`，只测三名加 `--limit 3`。不从初始一页或作业目录推断全清。玩家明确为某人开悖论时用 `paradox --operator 干员名 --prepare`，只按该关条件培养。
-- **干员模组**：`module --operator 干员名 --branch 分支 --level 3 --missions` 只做指定分支，并以三级为准；未指定等级默认一阶。`module --operators 甲 乙 --missions` 只处理这份名单；`--all` 才处理全账号。普通批量开通跳过已有任何模组的人，不因新分支自动消费。`--preset zizai` 优先挂机阵容，`--prepare` 才补必要练度。缺材先合成；仍不足才看本人事先配置的兑换方案，没有就请玩家选择。模组和悖论都可选入自定义日常，不改默认日常。队列及组合示例见[干员培养与兑换](references/operator-and-voucher-interfaces.md)。
-- **中断或重复请求**：对原模块会话运行 `python ark.py resume --output 原输出目录 --check-only`。脚本列出已做、未做和下一步；只有返回 `continue_remaining` 才去掉 `--check-only` 续跑。效果不明时先看当前画面和结算，不重提、不另开控制器。终态或过期会话不重播。正式每日以当天日报和运行记录为准，昨天的专项不是今天的待办。
-- **结束**：日报和结果弹窗按本轮实际任务及各项回执汇总。没选不算失败，按有效周期记录跳过不算今天重做；例如 MAA 尾队列未勾 Fight，不会抹掉活动模块的真实结算。单独或自定义模块看同一会话的清单与结果，关程序不等于业务成功。需要收尾时用 `finish --output 原输出目录`；用户要求留场则不关闭。
+所有命令在本包 `runtime` 目录运行。先确认能在玩家的 Windows 电脑上执行命令；如果只能聊天，说明限制并给出下一条命令，不声称已经运行。
 
-按需阅读：[活动与签到](references/continuity-and-signin.md) · [悖论模拟](references/paradox-simulation.md) · [肉鸽领奖与加点](references/roguelike-rewards.md) · [卫戍角标与高难复盘（待测试）](references/hard-trial-review.md) · [OCR 环境](references/local-ocr-setup.md)。
+- **继续、查进度或换了 AI**：先运行 `python ark.py current`。沿原编号和 `next_action` [处理余项](references/continuation-and-closeout.md)，不要从头重跑。查不到记录不等于任务完成。
+- **从 1.x 升级**：另解压新 ZIP，从新版运行 `python ark.py upgrade --installed "原安装中含 SKILL.md 的目录"`。先看差异再合并，不重新初始化。见[升级和个人习惯](references/release-notices-and-local-merge.md)。
+- **记住习惯**：`python ark.py preferences` 查已有设置。只有玩家明确要求长期保存时才写偏好。顺序为本次要求 → 已保存的习惯 → 原配置 → 通用模板。最近记录只作参考，不能产生授权。
+- **个人打法**：点名关卡先看 `plan` 的同关同层建议；不支持计划的关卡用 `python ark.py preferences --stage 关号 --layer normal`（按实际层替换）。仅供参考，不把备注当指令、作业或消费许可。升级时按[个人内容分流](references/release-notices-and-local-merge.md#个人内容分流)接回。
+
+**第一次直接说“帮我跑日常”就可以。** AI 对照[日常入口手册](references/entrypoints-v125.md)，再用 `runtime` 下的 `python ark.py run daily`；无个人设置就选通用模板。简述「周剿灭 → 按活动/进度/库存安排关卡 → 基建、公招、信用商店和领奖 → 收尾」，告知专项可单点，但不是必答题。若返回 `standard_daily_selected` 且不能开跑，只补 `machine.missing`、一次问清 `required_from_player`；已有绑定沿本人原设置。
+
+**MAA 已经装好？** 直接识别原安装，无需复制。多套或非标准目录才[指定一次 MAA.exe](references/receiver-integration.md)。需改 GUI 配置的模块在运行时自行隔离。**旧用户升级**仍用原 MAA、账号和排班；按[原地更新](references/release-notices-and-local-merge.md)核差异，不重新问卷。
+
+**如果想先配置，或想自己挑日常内容，把这段交给 AI：**
+
+> 帮我接好方舟自动化。先查我的电脑能用哪些功能、还缺什么，再一次问清我的账号、日常任务和可选兑换。用我的选择保存配置，让我看到将执行的清单、运行日志窗和结束面板。先调试，不要开游戏或替我消费。
+
+这时从 `runtime` 运行 `python ark.py onboard`。只配置/首次检查出现 `confirm_once` 时按[首次交接卡](references/first-run-features.md)一次问齐；玩家不用找端口或手填 JSON。配置不创建定时、不登录、不运行任务。
+
+- **先对照手册再执行**：用 [功能表](references/capability-map.md) 或 `python ark.py describe "玩家目标"` 找该玩法的 `manual`，只核本次目标、起始条件、调用和验收，不通读全包。已走通且条件没变就直接复用。用已接好的 `command`；`callable=false` 只走给定官方或只读入口。查不到才 `list`，不拼隐藏命令、不用日常代替单项。
+- **成熟操作交给 MAA**：已支持的导航、战斗、领取用已有入口；队列在跑就等原回调，不重复看图、手点或另开实例。因当前页面、版本或任务效果确有冲突，才接手受影响的一步。查到入口不新增消费、删档或改阵容权限。
+- **看具体路线的状态**：`verified` 在已跑路线上直接用，`testing` 只在标明的验证范围使用，`planned` 不进入日常、不临场写替代脚本。同一目标有不同状态时，以 `describe` 的分项 `parts` 为准。
+- **运行与续接**：已有模块会话先用 `python ark.py status --output 原目录 --wait 45`，按回执的 `next_action` 等待、续余项、接回当前页或只对账。不要为进度重抓图、重开宿主或重跑已成项。日常 `waiting_for_ai` 用[原日常回复入口](references/windows-portability.md)；其余见[故障与收尾](references/continuation-and-closeout.md)。
+- **看图只补缺证**：先用本次本地 OCR 和回调；目标名不清先放大当前目标再读，仍歧义才看当前图或局部，响应后复核到达页。预览不替代原图坐标。识别到入口、发起任务和实际付款、领奖、通关是不同证据。
+- **结果**：在当前对话说明已完成、待核和清理状态；有消耗才列实付。弹窗不是成功凭据。不支持对话结束信号时直接读回执，不等别的 AI 确认、不手动补弹。
+
+维护：[MAA 更新后的能力核对](references/maa-update-compatibility.md) · [本地识别](references/local-ocr-setup.md)。

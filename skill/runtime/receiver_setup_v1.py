@@ -33,14 +33,29 @@ def local(root, relative):
     return path
 
 
+def bound_profile(root, binding):
+    """Keep normal player settings relative to the installation; read old absolute bindings in place."""
+    root=Path(root).resolve()
+    ref=Path(binding.get('profile') or PROFILE)
+    if not ref.is_absolute():return local(root,ref)
+    if tuple(s.casefold() for s in ref.parts[-2:])==('config','receiver_profile.json') and (root/PROFILE).is_file():
+        # If the installation moved, never cross back into the old directory to
+        # hide a local mismatch. configured() verifies this file's original digest.
+        return root/PROFILE
+    return ref
+
+
 def profile(path=None, root=ROOT):
     path = Path(path or Path(root) / PROFILE).resolve()
     data = read(path)
     if data.get('schema_version') != 1:
         raise ValueError('本机配置 schema_version 必须为 1')
-    for name in ('account_key', 'game_package', 'mumu_root', 'python'):
+    for name in ('account_key', 'game_package', 'python'):
         if not isinstance(data.get(name), str) or not data[name].strip():
             raise ValueError('请填写本机配置字段：' + name)
+    if not data.get('mumu_root'):
+        from mumu_install_v1 import install_root
+        data['mumu_root'] = str(install_root())
     if data['game_package'] not in ('com.hypergryph.arknights', 'com.hypergryph.arknights.bilibili'):
         raise ValueError('当前公开接入支持国服官服/B服；其它渠道需要对应适配')
     resources = data.get('resources') or {}
@@ -69,7 +84,12 @@ def integrity(root=ROOT):
         if name in seen:
             raise ValueError('源码清单有重复路径：' + name)
         seen.add(name)
-        if sha(local(root, name)) != row['sha256'].upper():
+        file = local(root, name)
+        if sha(file) != row['sha256'].upper():
+            if file.suffix.lower() in ('.py','.ps1','.json','.md'):
+                raw = file.read_bytes()
+                if hashlib.sha256(raw.replace(b'\r\n', b'\n')).hexdigest().lower() == row['sha256'].lower():
+                    raise ValueError('安装时行尾被改写：' + name + '。从同版原始 ZIP 重新解压源码；保留账号配置，不重签清单。')
             raise ValueError('源码已改变，请合并并重新建立本地基线：' + name)
     required = {'ark.py', 'arknights_auto.py', 'receiver_setup_v1.py', 'receiver_catalog_v1.py',
                 'receiver_session_v1.py', 'receiver_operations_v1.py', 'receiver_goals_v1.py',
@@ -124,6 +144,8 @@ def initialise(path=None, root=ROOT):
         if old.get('source_manifest_sha256') != checked['manifest_sha256']:
             raise ValueError('已安装代码版本改变；请通过对话合并升级，不自动覆盖旧绑定')
         return dict(status='already_initialised', game_actions=0, binding=str(sink))
+    from maa_connection_v1 import binding_choice
+    maa_choice=binding_choice(root,data)
     files = {
         'PROJECT_CONTRACT.json': contract(data),
         'BUSINESS_RULES.json': dict(schema_version=1,
@@ -168,16 +190,19 @@ def initialise(path=None, root=ROOT):
         written[name] = sha(dest)
     sink.parent.mkdir(parents=True, exist_ok=True)
     with sink.open('x', encoding='utf-8') as stream:
-        json.dump(dict(schema_version=1, profile=str(source), profile_sha256=sha(source),
+        json.dump(dict(schema_version=1, maa_connection=maa_choice, profile=source.relative_to(root.resolve()).as_posix() if source.is_relative_to(root.resolve()) else str(source), profile_sha256=sha(source),
             source_manifest_sha256=checked['manifest_sha256'], managed_files=written,
-            account_key=data['account_key'], live_verified=False), stream, ensure_ascii=False, indent=2)
+            account_key=data['account_key'], bound_target={k:str(target[k]) for k in ('created_timestamp','android_version','package')},
+            live_verified=False), stream, ensure_ascii=False, indent=2)
     pending.unlink()
     return dict(status='initialised', game_actions=0, binding=str(sink), live_verified=False)
 
 
 def configured(path=None, root=ROOT):
-    data, source, target = profile(path, root)
     binding = read(Path(root) / BINDING)
+    data, source, target = profile(path or bound_profile(root,binding), root)
+    if 'bound_target' in binding and binding['bound_target']!={k:str(target[k]) for k in ('created_timestamp','android_version','package')}:
+        raise ValueError('实例或服别已改变，保留原账号数据，先确认新目标；不按端口自动换绑')
     if binding.get('profile_sha256') != sha(source) or binding.get('account_key') != data['account_key']:
         raise ValueError('本机账号/配置与绑定不同，请检查配置差异')
     checked = integrity(root)
@@ -186,7 +211,8 @@ def configured(path=None, root=ROOT):
     for name, value in binding['managed_files'].items():
         if sha(local(root, name)) != value:
             raise ValueError('本机配置改变，需要合并而不是覆盖：' + name)
-    return data, target, checked
+    from receiver_habits_v2 import effective
+    return effective(root,data), target, checked
 
 
 def base_plan(data, root=ROOT):
@@ -207,15 +233,17 @@ def base_plan(data, root=ROOT):
 
 
 @contextmanager
-def environment(data, root=ROOT):
+def environment(data, root=ROOT, *, operations=(), launch=False):
     """Resolve paths before importing the legacy runtime; no launch here."""
     from unittest.mock import patch
+    from maa_connection_v1 import plan,set_env
+    selection=plan(root,data,operations,launch=launch)
     values = {'ARKNIGHTS_MUMU_ROOT': data['mumu_root'], 'ARKNIGHTS_PYTHON': data['python'],
         'ARKNIGHTS_GAME_PACKAGE': data['game_package'], 'ARKNIGHTS_DEVICE': data.get('device', '127.0.0.1:0'),
-        'ARKNIGHTS_MAA_ROOT': str(Path(root) / '.runtime_maa/MAA-App'),
-        'ARKNIGHTS_MAA_PATH': str(Path(root) / '.runtime_maa/MAA-App/MAA.exe'),
+        **set_env(selection),
         'ARKNIGHTS_AUTO_PROJECT_ROOT': str(root),
-        'ARKNIGHTS_AUTO_BASE': str(root), 'ARK_SCRIPT_SCREENSHOT_BACKEND': 'adb'}
+        'ARKNIGHTS_AUTO_BASE': str(root), 'ARK_SCRIPT_SCREENSHOT_BACKEND': 'adb',
+        'ARK_CONSOLE_DETAIL': os.environ.get('ARK_CONSOLE_DETAIL','summary')}
     with patch.dict(os.environ, values):
         yield
 
@@ -233,13 +261,17 @@ def preflight(data, target, *, probe=True, root=ROOT):
     from local_ocr_v6_small_v1 import preflight as ocr_check
     from daily_environment_final_boundary_v1 import require_desktop_identity
     from daily_runtime_target_v1 import inventory
-    return dict(checked, status='PASS', game_actions=0, environment_probed=True,
+    from mumu_install_v1 import adb_path
+    adb = adb_path(Path(data['mumu_root']), target['android_version'], validate=True)
+    renderer=Path(os.environ.get('SystemRoot','C:/Windows'))/'System32/WindowsPowerShell/v1.0/powershell.exe'
+    return dict(checked, status='PASS', game_actions=0, environment_probed=True, adb=adb,
+        log_view='windows_wpf_available' if renderer.is_file() else 'missing_windows_powershell',
         maa=maa_check(), ocr_model=ocr_check()['model'], execution_identity=require_desktop_identity(),
         target=inventory(cli, target))
 
 
 @contextmanager
-def base_scope(app):
+def base_scope(app, *, trade_first=False):
     """Reuse existing verified base adapter in a reversible single-step scope."""
     from unittest.mock import patch
     from ark_host.runtime_services_v3 import boundary
@@ -248,7 +280,9 @@ def base_scope(app):
              '_daily_base_333_verified_execution_v1_installed', '_base333_active_maa_scope')
     missing = object()
     old = {name: getattr(app, name, missing) for name in names}
-    with boundary(app, base_policies=True), patch.object(verified, 'ACTIVE_CONFIG',
+    from contextlib import nullcontext
+    from daily_base_trade_first_v1 import boundary as trade_policy
+    with boundary(app, base_policies=True), (trade_policy(app) if trade_first else nullcontext()), patch.object(verified, 'ACTIVE_CONFIG',
             Path(app.BASE) / 'runtime_state/base_333_active_single_plan.json'):
         try:
             verified.install(app)
@@ -294,6 +328,9 @@ def assembled(data, checked, main=None, root=ROOT, operations=()):
     from contextlib import ExitStack
     from unittest.mock import patch
     import arknights_daily_runtime_v12 as app
+    from maa_connection_v1 import protect
+    from owned_app_exit_v1 import boundary as normal_exit
+    from daily_base_trade_first_v1 import boundary as trade_first
     if main is not None:
         # Single modules do not install the full daily bootstrap (which checks
         # unrelated current-event maps). Use the existing common host services.
@@ -313,6 +350,8 @@ def assembled(data, checked, main=None, root=ROOT, operations=()):
             kwargs['max_attempts'] = min(kwargs.get('max_attempts', 5), data.get('max_attempts', 5))
             return original_compile(mode, **kwargs)
         with ExitStack() as stack:
+            stack.enter_context(normal_exit(app))
+            stack.enter_context(protect(app))
             stack.enter_context(patch.object(app, 'compile_execution_plan', compile_plan))
             stack.enter_context(patch.object(app, '_foreground_mumu_display', return_value=True))
             stack.enter_context(patch.object(app, '_consume_confirmed_red_expiring_potion', return_value=False, create=True))
@@ -345,10 +384,20 @@ def assembled(data, checked, main=None, root=ROOT, operations=()):
     previous = list(sys.argv)
     try:
         with selected_scope(selected, checked), ExitStack() as stack:
+            stack.enter_context(normal_exit(app))
+            stack.enter_context(protect(app))
+            from executor_result_notice_v1 import stage
+            def defer_result(report=None,final=False):
+                if not final or not report:return
+                rid=(report.get('execution_accounting') or report.get('daily_execution_vector') or {}).get('run_id')
+                if rid:stage(Path(root),rid,report,app._truthful_completion_summary(report))
+            stack.enter_context(patch.object(app,'notify_completion',defer_result))
             from daily_execution_vector_v1 import boundary as execution_vector, presentation
             stack.enter_context(presentation())
             original_main = run_daily.main
             def final_consumer(*a, **k):
+                if data.get('base_plan') and data.get('trade_first') is True:
+                    stack.enter_context(trade_first(app))
                 # Execute after all legacy wrappers have rebuilt argv/hooks.
                 app._DAILY_EXISTING_SANITY_ONLY = True
                 if '--existing-sanity-only' not in sys.argv:
@@ -366,11 +415,21 @@ def assembled(data, checked, main=None, root=ROOT, operations=()):
                     if main is not None:
                         return main(app)
                     run_id=sys.argv[sys.argv.index('--run-id')+1] if '--run-id' in sys.argv else None
-                    from daily_event_toolbox_v1 import boundary as event_toolbox
+                    from event_store_review_v1 import boundary as event_toolbox
+                    from executor_turn_end_v1 import arm
+                    if run_id:
+                        from receiver_context_v1 import remember
+                        remember(Path(root).resolve(),data,run_id)
+                        arm(Path(root).resolve(),run_id)
                     from contextlib import nullcontext
                     opted=data.get('enable_event_toolbox_in_daily') is True and data.get('game_package') in ('com.hypergryph.arknights','com.hypergryph.arknights.bilibili')
                     with (event_toolbox(app,run_id) if opted else nullcontext()), patch.object(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',data.get('allow_finite_event_currency') is True,create=True), execution_vector(app,run_daily,run_id),patch.object(run_daily, 'ENGINE_SHA256', sha(Path(root) / run_daily.ENGINE_FILE)):
-                        return original_main(*a, **k)
+                        settle=run_daily.settle_manifest
+                        def attributed(row,*args,**kwargs):
+                            if run_id and row.get('run_id')==run_id:row.setdefault('account_key',data['account_key'])
+                            return settle(row,*args,**kwargs)
+                        with patch.object(run_daily,'settle_manifest',attributed):
+                            return original_main(*a, **k)
             stack.enter_context(patch.object(run_daily, 'main', final_consumer))
             stack.enter_context(patch.object(app, 'ENABLE_SSS_IN_FULL', data.get('enable_sss_in_daily') is True))
             if data.get('base_plan'):

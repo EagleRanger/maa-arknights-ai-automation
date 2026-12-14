@@ -1,5 +1,7 @@
 """日志悬浮窗 - 实时显示脚本运行状态"""
-import tkinter as tk
+import json
+import time
+from ark_window_style import launch, display_line
 import ctypes
 import os
 
@@ -31,110 +33,70 @@ PID_FILE = os.path.join(BASE, "outputs", "log_viewer.pid")
 def acquire_viewer_mutex():
     """日志窗单实例，避免每次运行重复弹窗。"""
     kernel32 = ctypes.windll.kernel32
-    handle = kernel32.CreateMutexW(None, False, "Local\\ArknightsAutoLogViewer")
+    import hashlib
+    scope=hashlib.sha256(os.path.normcase(os.path.realpath(BASE)).encode('utf-8')).hexdigest()[:16]
+    handle = kernel32.CreateMutexW(None, False, "Local\\ArknightsAutoLogViewer-"+scope)
     if not handle or kernel32.GetLastError() == 183:
         if handle:
             kernel32.CloseHandle(handle)
         return None
     return handle
 
-class LogViewer:
-    def __init__(self):
-        self.root = tk.Tk()
-        self.root.title(WINDOW_TITLE)
-        self.root.geometry("800x500+50+50")
-        # MuMu/MAA会频繁切换前台窗口。始终置顶会在每次切换时重新抢到
-        # Z-order，看起来像旧日志窗反复闪现。日志窗应保持为普通窗口，
-        # 需要查看时由用户手动切回，不得干扰游戏画面。
-        self.root.attributes("-topmost", False)
-        self.last_pos = 0  # 文件读取位置
-
-        # 状态栏
-        self.status_label = tk.Label(self.root, text=DEFAULT_STATUS, font=("Microsoft YaHei UI", 12, "bold"),
-                                      bg="#1e1e1e", fg="#00ff00", anchor="w", padx=10, pady=4)
-        self.status_label.pack(fill=tk.X)
-
-        # 日志文本框 + 滚动条
-        frame = tk.Frame(self.root)
-        frame.pack(fill=tk.BOTH, expand=True)
-
-        scrollbar = tk.Scrollbar(frame)
-        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-
-        self.text = tk.Text(frame, font=("Microsoft YaHei UI", 10), bg="#1e1e1e", fg="#cccccc",
-                           wrap=tk.WORD, yscrollcommand=scrollbar.set)
-        self.text.pack(fill=tk.BOTH, expand=True)
-        scrollbar.config(command=self.text.yview)
-
-        # 颜色标签
-        self.text.tag_config("error", foreground="#ff4444")
-        self.text.tag_config("warn", foreground="#ffaa00")
-        self.text.tag_config("success", foreground="#00ff00")
-        self.text.tag_config("info", foreground="#cccccc")
-
-        self.root.after(1000, self.update_log)
-        self.root.mainloop()
-
-    def at_bottom(self):
-        """检查用户是否在底部"""
-        return self.text.yview()[1] >= 0.98
-
-    def update_log(self):
-        try:
-            if os.path.exists(STOP_FILE):
-                self.root.destroy()
-                return
-            # 读状态
-            if STATUS_FILE and os.path.exists(STATUS_FILE):
-                with open(STATUS_FILE, 'r', encoding='utf-8') as f:
-                    self.status_label.config(text=f.read().strip())
-
-            # 增量读取日志(只读新增部分)
-            if os.path.exists(LOG_FILE):
-                with open(LOG_FILE, 'r', encoding='utf-8') as f:
-                    f.seek(self.last_pos)
-                    new_content = f.read()
-                    self.last_pos = f.tell()
-
-                if new_content:
-                    should_scroll = self.at_bottom()
-                    for line in new_content.splitlines():
-                        if LOCALIZE_PHANTOM:
-                            line = localize_phantom_log_line(line)
-                        if "[ERROR]" in line or "❌" in line:
-                            self.text.insert(tk.END, line + "\n", "error")
-                        elif "[WARN]" in line or "⚠️" in line:
-                            self.text.insert(tk.END, line + "\n", "warn")
-                        elif "通关" in line or "✅" in line:
-                            self.text.insert(tk.END, line + "\n", "success")
-                        else:
-                            self.text.insert(tk.END, line + "\n", "info")
-
-                    # Tk Text 会把所有历史文本永久留在进程内。长跑只保留最近
-                    # 3000 行；完整日志仍在磁盘，窗口内存不再随运行时间增长。
-                    line_count = int(self.text.index("end-1c").split(".")[0])
-                    excess = line_count - MAX_TEXT_LINES
-                    if excess > 0:
-                        self.text.delete("1.0", f"{excess + 1}.0")
-
-                    if should_scroll:
-                        self.text.see(tk.END)
-
-        except Exception:
-            pass
-
-        self.root.after(2000, self.update_log)
+def LogViewer():
+    """Only the viewer tails files; no game calls, AI requests or desktop input."""
+    env=dict(os.environ,ARKNIGHTS_LOG_FILE=os.path.abspath(LOG_FILE),ARKNIGHTS_LOG_TITLE=WINDOW_TITLE)
+    child=launch('log',pipe=True,env=env)
+    offset=0
+    last_status=None
+    try:
+        while child.poll() is None and not os.path.exists(STOP_FILE):
+            status=DEFAULT_STATUS
+            lines=[]
+            try:
+                if STATUS_FILE and os.path.exists(STATUS_FILE):
+                    with open(STATUS_FILE,encoding='utf-8-sig') as stream:status=stream.read().strip() or DEFAULT_STATUS
+                if os.path.exists(LOG_FILE):
+                    with open(LOG_FILE,encoding='utf-8-sig',errors='replace') as stream:
+                        if os.fstat(stream.fileno()).st_size<offset:offset=0
+                        stream.seek(offset)
+                        for line in stream:
+                            line=line.rstrip('\r\n')
+                            if LOCALIZE_PHANTOM:line=localize_phantom_log_line(line)
+                            lines.append(display_line(line))
+                        offset=stream.tell()
+            except OSError:pass
+            if lines or last_status!=status:
+                child.stdin.write(json.dumps(dict(status=status,lines=lines[-MAX_TEXT_LINES:]),ensure_ascii=False)+'\n')
+                child.stdin.flush()
+                last_status=status
+            time.sleep(.8)
+    except (BrokenPipeError,OSError):
+        if child.poll() is None and not os.path.exists(STOP_FILE):raise
+    finally:
+        try:child.stdin.close()
+        except OSError:pass
+        import subprocess
+        try:child.wait(timeout=3)
+        except subprocess.TimeoutExpired:child.terminate();child.wait(timeout=3)
 
 if __name__ == "__main__":
     _mutex = acquire_viewer_mutex()
     if _mutex:
         os.makedirs(os.path.dirname(PID_FILE), exist_ok=True)
+        import psutil
+        try:
+            if os.path.getmtime(STOP_FILE) < psutil.Process().create_time():
+                os.unlink(STOP_FILE)
+        except FileNotFoundError:
+            pass
         with open(PID_FILE, "w", encoding="ascii") as f:
             f.write(str(os.getpid()))
         try:
             LogViewer()
         finally:
             try:
+                if os.path.exists(STOP_FILE):
+                    os.remove(STOP_FILE)
                 if os.path.exists(PID_FILE):
                     os.remove(PID_FILE)
             except OSError:

@@ -107,7 +107,19 @@ def detail_target(rows,maps):
     return matches[0] if len(matches)==1 else None
 
 
-def discover_one(app, maps, *, exclude=()):
+def custom_sort_entry(rows):
+    """Plain roster before the saved sort has been set. Prefer its labelled button."""
+    from operator_roster_page_v1 import roster
+    if not roster({'items':rows}):return None
+    if not all(sum(compact(t)==label and left<x<right and 12<y<96 for t,x,y in rows)==1
+               for label,left,right in [('等级',1150,1450),('稀有度',1370,1530)]):return None
+    for labels in ({'自定义排序','自定義排序'},{'...','…','···'}):
+        pts=[(x,y) for t,x,y in rows if compact(t) in labels and 1500<x<1780 and 12<y<96]
+        if pts:return pts[0] if len(pts)==1 else None
+    return None
+
+
+def discover_one(app, maps, *, exclude=(), initial_rows=None):
     """Navigate from home or the roster, using the native sort and live card label."""
     from operator_home_labels_v1 import is_home
     evidence=[]
@@ -123,14 +135,27 @@ def discover_one(app, maps, *, exclude=()):
         return hits[0] if len(hits)==1 else None
     seen=set();inspected_slots=set()
     for _ in range(32):
-        rows=read('roster')
+        rows=initial_rows if initial_rows is not None else read('roster')
+        initial_rows=None
+        if any(450<x<1500 and 200<y<1000 and any(w in compact(t) for w in ('是否','确定','确认','取消'))
+               for t,x,y in rows):break  # modal owns focus; never tap the roster behind it
         if is_home(rows):
             tag='home';point=one(rows,{'干员'},(1310,390,1700,640))
         else:
             sort=sorted_roster(rows)
-            if sort and sort['drawer']:
-                tag='close' if sort['cards'] else 'sort'
-                point=one(rows,{'X','×','x'},(1750,0,1920,105)) if sort['cards'] else sort['sort']
+            from operator_roster_cursor_v1 import open_drawer, header, LABELS
+            role_close=open_drawer(rows)
+            role=header(rows)
+            if role_close:
+                # “ALL” and “收起” belong to the same open profession rail.
+                # Cards behind either drawer aren't actionable.
+                if 'all_roles' not in seen:
+                    tag='all_roles';point=one(rows,{'ALL'},(1770,90,1920,168))
+                else:
+                    tag='close_roles';point=role_close
+            elif sort and sort['drawer']:
+                tag='close' if sort['cards'] or 'sort' in seen else 'sort'
+                point=one(rows,{'X','×','x'},(1750,0,1920,105)) if tag=='close' else sort['sort']
             elif sort and sort['cards']:
                 # Only coordinates from this freshly read roster are actionable.
                 # Inspections do not change the list; remember grid slots, not
@@ -151,15 +176,16 @@ def discover_one(app, maps, *, exclude=()):
                         return dict(target=None,evidence=evidence,reason='excluded_return_unverified')
                     inspected_slots.add(slot(point))
                     continue  # Re-read the current card rows, never reuse sort['cards'].
-                return dict(target=target,point=point,
+                return dict(target=target,point=point,detail_rows=detail,
                             visible_pending=len(sort['cards']),evidence=evidence)
+            elif sort and role and role[0] in LABELS.values():
+                tag='open_roles';point=role[1:]
             elif sort:
                 # The custom slot remembers its label across logins even when
                 # “等级” is the active sort. Select the visible header first.
                 tag='activate_saved_sort';point=sort['sort']
             else:
-                header=one(rows,{'等级'},(1150,0,1470,100)) and one(rows,{'稀有度'},(1380,0,1530,100))
-                tag='menu';point=one(rows,{'...','…','···'},(1550,0,1800,110)) if header else None
+                tag='menu';point=custom_sort_entry(rows)
         if point is None or tag in seen:break
         seen.add(tag);press(point)
     return dict(target=None,evidence=evidence,reason='live_roster_or_pending_card_unverified')

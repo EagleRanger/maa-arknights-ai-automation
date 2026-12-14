@@ -465,7 +465,7 @@ def daily(app):
             try:
                 row=app._RUN_SUMMARY['operator_modules']=service(app)
                 if row.get('home_verified') is False:
-                    app.log('[模组] 未确认回到首页，保留现场交原执行对话','WARN')
+                    app.log('[模组] 未确认回到首页，保留现场。请当前 AI 核对本轮截图。','WARN')
                     return False
             except Exception as exc:app._RUN_SUMMARY['operator_modules']=dict(status='needs_review',detail=str(exc))
         return ok
