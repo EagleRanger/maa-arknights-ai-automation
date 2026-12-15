@@ -19,13 +19,17 @@ def exact_name(value):
     return re.sub(r'[<>《》〈〉「」『』\s]', '', str(value or ''))
 
 
-def discover_event(name, stories, maa_root, now=None):
-    """Read current MAA calendar/navigation/tile metadata; no UI or downloads.
+from event_sections_v1 import add_sections
 
-    Discover only normal chapters actually declared by MAA. Never infer EX open
-    dates, challenge availability, farming priorities, or copied coordinates.
+
+def discover_event(name, stories, maa_root, now=None):
+    """Read MAA metadata; explicit-time replays never refresh public data.
+
+    Discover core stages plus independently dated sections. Never infer open
+    dates from the farm list or allow updates to stand in for clear evidence.
     Unsupported layouts return a developer-owned diagnostic, not a user choice.
     """
+    live = now is None
     normalized = exact_name(name)
     if not normalized:
         return None
@@ -63,8 +67,12 @@ def discover_event(name, stories, maa_root, now=None):
         tasks = json.loads(tasks_path.read_text(encoding='utf-8-sig'))
         overview = json.loads((root / 'Arknights-Tile-Pos' / 'overview.json').read_text(encoding='utf-8-sig'))
         entries = tasks[f'{prefix}-OpenOcr']['text']
-        section = tasks[f'{prefix}ChapterTo{prefix}']['text']
-        if not entries or not section or normalized not in {exact_name(x) for x in entries}:
+        chapter = tasks[f'{prefix}ChapterTo{prefix}']
+        section = chapter.get('text') or []
+        templates = chapter.get('template') or []
+        if isinstance(templates, str):
+            templates = [templates]
+        if not entries or not (section or templates):
             raise ValueError('MAA活动入口名称/篇章文字未闭环')
         by_code = {}
         tutorials = {}
@@ -81,8 +89,12 @@ def discover_event(name, stories, maa_root, now=None):
         missing_anchors=sorted(code for code in anchors if not any(r.get('code')==code for r in overview.values()))
         if missing_anchors:
             raise ValueError('MAA路线已匹配但地图资源未同步：' + '、'.join(missing_anchors))
-        if prefix=='DS' and normalized=='星星不愿入睡' and selected_family!='act56side':
-            raise ValueError('地图资源未唯一对应本期星星不愿入睡，不能使用历史 DS 关卡')
+        if anchors and not selected_family:
+            raise ValueError('推荐关无法确定地图所属期次，待补充活动资料')
+        if not section or normalized not in {exact_name(x) for x in entries}:
+            from event_sections_v1 import chapter_identity
+            section = chapter_identity(root, selected_family, story, templates, entries, anchors, live)
+            entries = [name, *section]
         for row in overview.values():
             code = str(row.get('code', ''))
             is_tutorial = bool(re.fullmatch(re.escape(prefix) + r'-TR-[1-9]\d*', code))
@@ -121,18 +133,20 @@ def discover_event(name, stories, maa_root, now=None):
         '_discovery_reason': 'MAA元数据已匹配；尚不代表图形验证或通关',
         '_source': 'MAA StageActivityV2 + Stages + Arknights-Tile-Pos',
     })
-    # Only this prerequisite order is supported by today's actual SR map.
-    # Other events retain discoverable tutorial nodes without inventing order.
-    if prefix == 'SR' and 'SR-TR-1' in tutorials and 'SR-1' in by_code:
-        result['prerequisite_stages'] = [dict(tutorials['SR-TR-1'], before='SR-1', kind='tutorial')]
-    if prefix == 'SR':
-        # 2026-09-05实机：旅行计划的一键领取后货币170→320、前三关待领消失。
-        result['task_keywords'] = ['旅行计划']
-    if prefix=='DS' and normalized=='星星不愿入睡' and selected_family=='act56side':
-        result['task_keywords']=['白日梦集']
-        if 'DS-TR-1' in tutorials and 'DS-1' in by_code:
-            result['prerequisite_stages']=[dict(tutorials['DS-TR-1'],before='DS-1',kind='tutorial')]
-            result['manual_prerequisites']=list(result['prerequisite_stages'])
+    try:
+        # Historical UI hints supply no stage IDs, modes or opening dates.
+        hints = json.loads(Path(__file__).with_name('event_ui_history.json').read_text(encoding='utf-8-sig'))
+        hint = hints.get(normalized, {})
+        if hint.get('tasks'):
+            result['task_keywords'] = hint['tasks']
+        first, intro = prefix+'-1', prefix+'-TR-1'
+        if hint.get('intro') and intro in tutorials and first in by_code:
+            result['prerequisite_stages'] = [dict(tutorials[intro],before=first,kind='tutorial')]
+            if hint['intro'] == 'assisted':
+                result['manual_prerequisites'] = list(result['prerequisite_stages'])
+        add_sections(result,root,overview,selected_family,now,story,live)
+    except (OSError,ValueError,TypeError,KeyError,AttributeError) as exc:
+        result.update(stages=[],_discovery_status='metadata_unverified',_discovery_reason=str(exc))
     return result
 
 

@@ -142,5 +142,8 @@ def boundary(app):
                      '_wait_unknown_navigation_page', 'goto_main_menu'):
             fn = getattr(app, name, None)
             if callable(fn):
+                if name=='handle_popups':
+                    from base_todo_signal_v1 import on_visible_panel
+                    fn=on_visible_panel(app,fn)
                 stack.enter_context(patch.object(app, name, scoped(fn)))
         yield

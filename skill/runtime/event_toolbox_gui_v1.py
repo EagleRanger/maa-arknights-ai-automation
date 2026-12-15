@@ -172,6 +172,22 @@ def consume_log(state,line,pid,node):
             counts[task]=counts.get(task,0)+1
 
 
+def zero_currency_result(app,folder,event,task,before):
+    """No order and no payment reservation. Reuse the verified DS exit."""
+    result=dict(status='no_event_currency',submitted=False,before=before['screenshot'],whole_store_empty=False)
+    if event=='星星不愿入睡' and (task.get('identity') or {}).get('name')=='星光集市':
+        from starlight_store_close_v1 import return_from_shelf
+        from event_map_reuse_v1 import standard_frame
+        words=[(key(t),x,y) for t,x,y in before.get('items',[])]
+        if not (page_ready(task,words) and corner_balances(words)==[0] and standard_frame(before['screenshot'])):
+            return dict(result,status='balance_unverified')
+        home=return_from_shelf(app,folder)
+        result['return_home']=home
+        if home['status']!='home_verified':
+            result.update(status='needs_review',detail='活动币为零，未提交；只复核返回首页')
+    return result
+
+
 def attempt(app,folder,event,task):
     """At most one GUI submit per run/step, including crashes and ambiguous returns."""
     folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
@@ -190,7 +206,7 @@ def attempt(app,folder,event,task):
     if task['kind']=='event_store':
         corners=corner_balances(before.get('items',[]))
         if len(corners)!=1:return dict(status='balance_unverified',submitted=False,before=before['screenshot'])
-        if corners==[0]:return dict(status='no_event_currency',submitted=False,before=before['screenshot'],whole_store_empty=False)
+        if corners==[0]:return zero_currency_result(app,folder,event,task,before)
     data=dict(status='prepared',item=task['gui_item'],node=task['id'],before=before['screenshot'],submitted=False)
     def reserve(pid):
         # Atomic with respect to a second caller; reserve BEFORE the external click.

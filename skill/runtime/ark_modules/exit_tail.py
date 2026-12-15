@@ -131,6 +131,7 @@ class ExitTail:
             remaining = int((timestamp(self.context.deadline)-self.clock()).total_seconds())
             if remaining <= 0: return Result('unknown', '已到收尾截止，队列状态待核验')
             # Infrast is the native chain name, not full production/rotation.
+            observed=len(getattr(app,'_RUN_SUMMARY',{}).get('extra_task_awards',[]))
             with patch.object(app, '_base333_active_maa_scope', {'CollectionOnly'}, create=True):
                 completed = app.wait_maa_complete(timeout=min(600, remaining),
                     continue_after_chain_error=True, prestarted_boundary=True)
@@ -141,12 +142,18 @@ class ExitTail:
             statuses = {c: app._taskchain_status(text, c).get('ok') is True for c in chains}
             ReceiptStore(proof).save({'run_id': self.context.run_id, 'log': text, 'chains': statuses,
                                      'queue_returned_complete': completed is True})
+            extra=None
+            if completed is True and statuses.get('Award') and self.available():
+                from task_tab_awards_v1 import after_award
+                seen=getattr(app,'_RUN_SUMMARY',{}).get('extra_task_awards',[])
+                extra=seen[-1] if len(seen)>observed else after_award(app,available=self.available)
+                if extra:ReceiptStore(out/'extra_task_awards.json').save(extra)
             home = self.home() is True
             image = str(app.shot('exit_tail_' + label))
             ok = all(statuses.values()) and home
             return Result('succeeded' if ok else 'partial',
                 '本次领取检查完成' if ok else '退出领取检查仍有未核验项', (str(proof), image),
-                {'chains': statuses, 'home_verified': home, 'collection_only': True,
+                {'chains': statuses, 'home_verified': home, 'collection_only': True, 'extra_task_awards': extra,
                  'claim_counts': None, 'changed_roster': False, 'new_recruits_started': 0})
         finally:
             if changed and app._maa_task_queue_running() is False:

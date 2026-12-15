@@ -55,6 +55,34 @@ def _ds_event_label(words,event,shop):
     return [*words,(event,*hits[0])]
 
 
+def _zero_balance(app,task,row,words):
+    """Recover only a lone slashed zero. A missing digit is never a balance."""
+    if (gui.corner_balances(words) or not any('关闭时间' in t for t,_,_ in words)
+            or not gui.label_hits(words,task['identity']['name'])):
+        return row,words
+    read=getattr(getattr(app,'_ocr_engine',None),'text_recognizer',None)
+    if not callable(read):return row,words
+    from poll_frames_v1 import image_of
+    import cv2
+    try:
+        img=image_of(row['screenshot'])
+        if img is None or img.shape[:2]!=(1080,1920):return row,words
+        # The preceding cell must be empty, otherwise 10/100 could end in 0.
+        strip=img[41:75,1800:1852,:3].min(axis=2)>125
+        if strip[:,:24].any() or strip[:,24:].sum()<65:return row,words
+        crops=[cv2.resize(img[y:b,x:r],None,fx=3,fy=3)
+               for x,y,r,b in ((1810,33,1859,80),(1818,38,1856,76))]
+        values,_=read(crops)
+        if len(values)!=2 or not all(str(t).strip()=='0' and float(c)>=.94 for t,c in values):
+            return row,words
+    except (OSError,ValueError,TypeError,KeyError,IndexError,cv2.error):
+        return row,words
+    hit=('0',1837,58)
+    checked=[*words,hit]
+    if not gui.page_ready(task,checked):return row,words
+    return dict(row,items=[*row.get('items',[]),hit],balance_source='same_frame_zero_dual_read'),checked
+
+
 def route(app,out,event,task,run_id=None):
     name=task['identity']['name']
     reread={}
@@ -82,7 +110,7 @@ def route(app,out,event,task,run_id=None):
             words=zoom(row,words,event,(0,690,690,1060))
         elif any('关闭时间' in t for t in labels) and not gui.label_hits(words,name):
             words=zoom(row,words,name,(0,115,650,335))
-        return row,words
+        return _zero_balance(app,task,row,words)
     def handoff(row):
         # The receiver may recognise the originals and navigate once under this owner.
         # The game page, currency and stock still have to pass the same check before purchase.

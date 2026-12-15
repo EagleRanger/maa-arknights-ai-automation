@@ -5,7 +5,7 @@
 请用可信来源的完整 Skill ZIP，不用 GitHub 自动生成的 Source code 压缩包。另解压新包，保留原目录。下列命令从**新包的 runtime** 运行，原安装目录指含 `SKILL.md` 的文件夹。
 
 1. `python ark.py upgrade --installed "原安装目录"`：先查原版本、个人习惯和运行状态。原会话未结束时先等，不关游戏或强行升级。
-2. `python ark.py upgrade --installed "原安装目录" --new-zip "新版.zip"`：只预览，不写入。已收录 v1.2.6、v1.2.7、v1.2.8 的原始发行清单。匹配其中之一时，无需旧 ZIP；版本号相同但指纹不同不算匹配。
+2. `python ark.py upgrade --installed "原安装目录" --new-zip "新版.zip"`：只预览，不写入。已收录 v1.2.6、v1.2.7、v1.2.8、v2.0.0 的原始发行清单。匹配其中之一时，无需旧 ZIP；版本号相同但指纹不同不算匹配。
 3. 返回 `review_before_apply` 且玩家已明确要求更新，才给同一条命令加 `--apply`。保留返回的备份路径。更新器不下载、不改定时、不额外启用任务或消费；写入失败回退本次变动，遇到并发修改时保留现场。
 4. 回到**原安装的 runtime**，依次执行 `python ark.py current`、`python ark.py plan daily`、`python ark.py check --task daily --probe`。对照旧偏好、实例、服别及原计划再交付。仅当玩家要求运行时才执行未完项。绝不靠重打验证升级。
 

@@ -100,9 +100,8 @@ def settle(app,folder,task,raw):
         frame,rows=gui.observe(app,folder,tag)
         return frame,readback_words(rows)
     folder=folder.resolve();lock,_=store_lock(folder)
-    admitted=read_message(folder.parent.parent/'accepted'/(task['flow_sha256']+'.json'))
-    if (admitted.get('status')!='effect_verified' or admitted.get('id')!=task['id'] or
-            admitted.get('flow_sha256')!=task['flow_sha256'] or task.get('finite_only') is not True):return
+    from event_store_compat_v1 import admitted
+    if task.get('finite_only') is not True or not admitted(folder.parent.parent,task,read_message(folder.parent/'plan.json')):return
     if (not idle() or raw!=read_message(folder/'action.json') or read_message(lock).get('step')!=str(folder)
             or not raw.get('gui_pid') or not raw.get('taskid') or raw.get('native_return')!='completed'
             or raw.get('native_started') is not True or raw.get('submitted') is not True):return
@@ -135,6 +134,16 @@ def settle(app,folder,task,raw):
     # Navigation and economic evidence settle independently. If the basket
     # cannot be verified, keep the original lock and still leave the known
     # shelf safely for the rest of daily. Never submit another purchase here.
+    ret=return_from_shelf(app,folder)
+    ret['payment_status']='effect_verified' if effect else 'readback_only'
+    ret['stock_evidence']=[row['screenshot'],second['screenshot']]
+    atomic_json(folder/'return_after_payment.json',ret)
+    return bool(effect)
+
+
+def return_from_shelf(app,folder):
+    """The caller has just verified the DS shelf, with or without a purchase."""
+    def idle():return app._maa_task_queue_running() is False
     ret={'status':'home_unverified'}
     if idle():
         app.tap(330,55)
@@ -149,10 +158,7 @@ def settle(app,folder,task,raw):
                     if is_home(home_words):
                         ret=dict(status='home_verified',evidence=frame['screenshot']);break
                 break
-    ret['payment_status']='effect_verified' if effect else 'readback_only'
-    ret['stock_evidence']=[row['screenshot'],second['screenshot']]
-    atomic_json(folder/'return_after_payment.json',ret)
-    return bool(effect)
+    return ret
 
 @contextmanager
 def collect_new():

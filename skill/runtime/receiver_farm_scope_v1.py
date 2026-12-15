@@ -20,8 +20,11 @@ def farm_restriction(event, scope, now=None):
     if scope.get('allow_event_farm') is False:
         return '用户当前指定任务优先，现有理智不用于材料补刷'
     now = now or datetime.now(LOCAL)
+    plan = (event or {}).get('phase_plan') or {}
+    if plan.get('unresolved_notice'):
+        return plan.get('review') or '新增分区待复核'
+    from event_sections_v1 import timestamp_due
     for section in (event or {}).get('pending_sections', []):
-        when = section.get('opens_at')
-        if when and datetime.fromisoformat(when) <= now:
+        if timestamp_due(section,now):
             return '活动已到新阶段开放时间，尚未接入任务列表：' + str(section.get('name', '新阶段'))
     return None

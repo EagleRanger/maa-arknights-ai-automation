@@ -313,6 +313,11 @@ def boundary(app):
                 if not signals.read():
                     if prefix:
                         app._LAST_MAA_RUN_LOG=prefix+app._get_current_maa_run_log()
+                    if (result is True and signals.finished and not signals.ambiguous
+                            and 'Award' in signals.completed and signals.current
+                            and signals.current[1]=='Award' and not signals.core.lost):
+                        from task_tab_awards_v1 import after_award
+                        after_award(app,identity=[*signals.current,signals.since.isoformat()])
                     return result
             first_queue=not prefix
             pid,chain,tid=signals.offline

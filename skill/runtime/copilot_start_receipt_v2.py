@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 import re
 import time
+from copilot_event_pair_v1 import EventPair, digest
 
 from copilot_start_receipt_v1 import (
     Proxy, core_started, cursor, empty_if_unchanged, fresh_text, job_identity,
@@ -53,6 +54,7 @@ class ImportSession:
 
     def load(self, value):
         self.path, self.identity = job_identity(value)
+        self.file_digest = digest(self.path)
         self.state.update(job=str(self.path), identity=self.identity)
         return self.ensure_loaded(force=True)
 
@@ -138,6 +140,10 @@ def boundary(app):
     original_read, original_check, original_status = (
         app._read_bounded_maa_log, app.check_maa_errors, app.read_maa_copilot_status)
     active = {}
+    pair = EventPair()
+
+    class LoadedChallenge(Exception):
+        """Return verified controls without running the legacy text entry/sleeps."""
 
     def scoped(after_line):
         if active.get('core_path') == str(app.MAA_LOG) and active.get('started'):
@@ -146,8 +152,16 @@ def boundary(app):
 
     def run(path, allow_sss_deploy=False):
         if allow_sss_deploy:
+            pair.normal = pair.loaded = None
             return original_run(path, allow_sss_deploy=True)
         path, _ = job_identity(path)
+        if not pair.current:
+            pair.normal = None
+        elif pair.current[1]=='challenge':
+            from copilot_mode_policy_v1 import file_reason
+            reason = file_reason(path, 'challenge')
+            if reason:
+                raise ValueError(reason+'；未提交MAA')
         state = dict(status='preparing', source=str(path), battle_started=False,
                      max_preparation_rounds=MAX_PREPARATION_ROUNDS)
         app._RUN_SUMMARY.setdefault('copilot_start_receipts', []).append(state)
@@ -161,6 +175,9 @@ def boundary(app):
             raw_edit, raw_start = edit.GetValuePattern(), start.GetInvokePattern()
             session = ImportSession(app, raw_edit, raw_start, state, active)
 
+            if pair.reuse(session, window, formation, path):
+                raise LoadedChallenge(session)
+
             class Value(Proxy):
                 def SetValue(self, value):
                     session.load(value)
@@ -172,6 +189,7 @@ def boundary(app):
             class Invoke(Proxy):
                 def Invoke(self):
                     session.invoke()
+                    pair.remember(session, window, path)
 
             class Start(Proxy):
                 def GetInvokePattern(self):
@@ -180,9 +198,15 @@ def boundary(app):
             return window, (Edit(edit), formation, Start(start))
 
         with patch.object(app, '_prepare_maa_copilot_page', prepare):
-            return original_run(str(path))
+            try:
+                return original_run(str(path))
+            except LoadedChallenge as ready:
+                session, = ready.args
+                app.log('[突袭作业] 同窗同关，普通作业仍已加载，跳过重复填入')
+                session.invoke()  # revalidate preview, preferences and fresh Core start
+                return True
 
-    with patch.object(app, 'run_maa_copilot', run), \
+    with pair.bind(app), patch.object(app, 'run_maa_copilot', run), \
          patch.object(app, '_read_bounded_maa_log', lambda after_line=0, path=None:
                       empty_if_unchanged(original_read(after_line, path), int(after_line or 0))), \
          patch.object(app, 'check_maa_errors', lambda after_line=0: original_check(scoped(after_line))), \

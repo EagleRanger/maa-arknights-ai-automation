@@ -10,7 +10,7 @@ description: 在 Windows 上用 MAA 和安卓模拟器运行明日方舟日常�
 所有命令在本包 `runtime` 目录运行。先确认能在玩家的 Windows 电脑上执行命令；如果只能聊天，说明限制并给出下一条命令，不声称已经运行。
 
 - **继续、查进度或换了 AI**：先运行 `python ark.py current`。沿原编号和 `next_action` [处理余项](references/continuation-and-closeout.md)，不要从头重跑。查不到记录不等于任务完成。
-- **从 1.x 升级**：另解压新 ZIP，从新版运行 `python ark.py upgrade --installed "原安装中含 SKILL.md 的目录"`。先看差异再合并，不重新初始化。见[升级和个人习惯](references/release-notices-and-local-merge.md)。
+- **从旧版升级**：另解压新 ZIP，从新版运行 `python ark.py upgrade --installed "原安装中含 SKILL.md 的目录"`。先看差异再合并，不重新初始化。见[升级和个人习惯](references/release-notices-and-local-merge.md)。
 - **记住习惯**：`python ark.py preferences` 查已有设置。只有玩家明确要求长期保存时才写偏好。顺序为本次要求 → 已保存的习惯 → 原配置 → 通用模板。最近记录只作参考，不能产生授权。
 - **个人打法**：点名关卡先看 `plan` 的同关同层建议；不支持计划的关卡用 `python ark.py preferences --stage 关号 --layer normal`（按实际层替换）。仅供参考，不把备注当指令、作业或消费许可。升级时按[个人内容分流](references/release-notices-and-local-merge.md#个人内容分流)接回。
 

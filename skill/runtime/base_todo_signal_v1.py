@@ -85,6 +85,158 @@ def home_badge(app,path,rows,detail=None):
     return 'unknown'
 
 
+
+# Only explicitly paired bottom-row free actions. A trust card and a recycler
+# card may both say "点击全部收取"; neither name nor its old position is enough.
+CAPTIONS={'可收获':'harvest','订单交付':'orders','干员信赖':'trust','材料产出':'materials'}
+VERBS={'收获':{'harvest'},'交付':{'orders'},'收取':{'harvest','trust','materials'}}
+ORDER=('harvest','orders','trust','materials')
+
+
+def panel_choices(items):
+    rows=[(re.sub(r'\s+','',unicodedata.normalize('NFKC',str(t))),x,y) for t,x,y in items]
+    if any(any(token in t for token in ('确认升级','确认购买','确认兑换','确定','取消','网络连接','获得物资'))
+           for t,x,y in rows if 200<y<920):
+        return [],'overlay'
+    choices={}
+    for label,x,y in rows:
+        if not (0<x<1200 and 900<y<1030):continue
+        match=re.fullmatch(r'(\d{0,3})点击全部(收取|收获|交付)',label)
+        if not match:continue
+        names={t for t,cx,cy in rows if abs(cx-x)<95 and 0<cy-y<85 and t in CAPTIONS}
+        if len(names)!=1:continue
+        kind=CAPTIONS[names.pop()]
+        if kind not in VERBS[match[2]] or match[1] and int(match[1])==0:continue
+        if kind in choices:return [],'ambiguous'
+        choices[kind]=(label,x,y)
+    labels={CAPTIONS[t] for t,x,y in rows if t in CAPTIONS and 0<x<1200 and 925<y<1080}
+    return [(k,choices[k]) for k in ORDER if k in choices], ('unpaired' if labels-choices.keys() else None)
+
+def drain_panel(app,row,other_actions,*,limited=False,first=None):
+    """One owner, fresh read per transition. Retry *reading* only, never a claim."""
+    from daily_base_notifications_v3 import recycle_reward_overlay
+    seen=set()
+    history=row['steps']
+    pending=None
+    retry=0
+    for i in range(12):
+        if app._maa_task_queue_running() is not False:
+            row['reason']='queue_not_idle';return False
+        if i==0 and first is not None:p,items=first
+        else:
+            p=app.shot(f'base_notify_panel_{i}')
+            items=app.ocr(p) if p else []
+        if not p or history and str(p)==history[-1].get('evidence'):
+            row['reason']='notification_frame_not_fresh';return False
+        txt=' '.join(str(t) for t,*_ in items)
+        choices,problem=panel_choices(items)
+        kinds={k for k,_ in choices}
+        known=any(w in txt for w in ('待办事项','线索交流','线索收集','干员休整','干员疲劳','信赖已满','暂无待办','暂无可领取'))
+        if (limited or pending) and not choices and any('点击全部' in str(t) and y>900 for t,x,y in items):
+            problem=problem or 'unpaired'
+        other=[] if limited or choices else other_actions(items)
+        if recycle_reward_overlay(items) and pending and pending['kind']=='materials' and 'dismiss' not in seen:
+            seen.add('dismiss')
+            choices=[]
+            other=[('关闭已确认的回收站奖励展示',*app.POS_DISMISS)]
+            problem=None
+        if problem or kinds&seen or (not choices and not known and not other):
+            if not problem and not choices and not other:
+                from daily_base_overview_v1 import overview
+                if overview(items):
+                    # Last card can close the drawer. Require a second fresh
+                    # empty overview, never tap the panel exit on the base map.
+                    from daily_base_notifications_v4 import empty_overview
+                    if empty_overview(p,items) and app._maa_task_queue_running() is False:
+                        app.wait(.4)
+                        confirm=app.shot('base_notify_verify_collapsed')
+                        if confirm and str(confirm)!=str(p) and empty_overview(confirm,app.ocr(confirm)):
+                            if pending:
+                                row.setdefault('verified_actions',[]).append(dict(pending,after=str(confirm),proof='empty_overview_twice'))
+                                row.pop('pending_panel_action',None)
+                            row.update(complete=True,panel_closed=True,one_click_collectables_cleared=True,
+                                       remaining_notifications_not_assumed_zero=True,empty_verification=[str(p),str(confirm)])
+                            return True
+            retry+=1
+            row.setdefault('panel_rechecks',[]).append(dict(frame=str(p),reason=problem or 'unchanged_or_unreadable'))
+            if retry<=2:
+                app.wait(.6)
+                continue
+            row['reason']='notification_action_unverified' if (problem or kinds&seen) else 'notification_page_unknown'
+            row['unconfirmed_panel_frame']=str(p)
+            return False
+        retry=0
+        if pending and (known or choices) and not recycle_reward_overlay(items):
+            row.setdefault('verified_actions',[]).append(dict(pending,after=str(p)))
+            row.pop('pending_panel_action',None)
+            pending=None
+        if choices:
+            kind,chosen=choices[0]
+            candidates=[c for _,c in choices]
+        elif other:
+            kind=None;chosen=other[0];candidates=other
+        else:
+            history.append(dict(evidence=str(p),items=items,actions=[]))
+            row.update(complete=True,one_click_collectables_cleared=True,
+                       remaining_notifications_not_assumed_zero=True,final_panel=str(p))
+            return True
+        if app._maa_task_queue_running() is not False:row['reason']='queue_not_idle';return False
+        history.append(dict(evidence=str(p),items=items,actions=candidates))
+        if kind:
+            seen.add(kind)
+            pending=dict(kind=kind,before=str(p),label=chosen[0])
+            row['pending_panel_action']=pending
+        app.tap(chosen[1],chosen[2]);app.wait(2)
+    row['reason']='notification_action_limit'
+    return False
+
+
+def on_visible_panel(app,handler):
+    """Observe the popup handler's own frame; never redirect a read-only probe or open a new page."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    def wrapped(*args,**kwargs):
+        summary=getattr(app,'_RUN_SUMMARY',{})
+        if (not getattr(app,'_RUN_MUTEX_HANDLE',None) or not (summary.get('login_visual') or {}).get('home_verified')
+                or not callable(getattr(app,'ocr',None)) or not callable(getattr(app,'shot',None))):
+            return handler(*args,**kwargs)
+        current={}
+        shot,ocr=app.shot,app.ocr
+        def capture(tag,*a,**kw):
+            current.clear()
+            path=shot(tag,*a,**kw)
+            if tag=='popup':current['path']=path
+            return path
+        def read(path,*a,**kw):
+            rows=ocr(path,*a,**kw)
+            if path and current.get('path')==path:current['items']=list(rows)
+            return rows
+        def invalidate(fn):
+            def call(*a,**kw):
+                current.clear()
+                return fn(*a,**kw)
+            return call
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(app,'shot',capture))
+            stack.enter_context(patch.object(app,'ocr',read))
+            for attr in ('tap','back','swipe','wait'):
+                fn=getattr(app,attr,None)
+                if callable(fn):stack.enter_context(patch.object(app,attr,invalidate(fn)))
+            result=handler(*args,**kwargs)
+        rows=current.get('items') or []
+        if result or not any(str(t).strip()=='待办事项' and x<280 and y>950 for t,x,y in rows):
+            return result
+        choices,issue=panel_choices(rows)
+        if not choices or issue or app._maa_task_queue_running() is not False:return result
+        receipts=summary.setdefault('visible_free_panels',[])
+        if receipts and not receipts[-1].get('complete'):return result
+        row=dict(complete=False,steps=[])
+        receipts.append(row)
+        if not drain_panel(app,row,None,limited=True,first=(current['path'],rows)):return result
+        return True
+    return wrapped
+
+
 def observe_home(app, first=None):
     if not callable(getattr(app,'goto_main_menu',None)) or app._maa_task_queue_running() is not False or (first is None and not app.goto_main_menu()):
         return dict(status='unknown',evidence=[])

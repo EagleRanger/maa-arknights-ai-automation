@@ -24,7 +24,10 @@ def read_balance(app,key):
     return value if row.get('verified') is True and type(value) is int and value>=0 else None
 
 
-def detail_balance(app,event,stage):
+from activity_sanity_format_v1 import header_ratios, boundary as sanity_format
+
+
+def detail_balance(app,event,stage,with_limit=False):
     """None = not on this detail. (None, paths) = correct page, unreadable AP; stay put."""
     from event_layout_profiles_v1 import inspect_frame
     if not callable(getattr(app,'shot',None)):return None
@@ -35,17 +38,15 @@ def detail_balance(app,event,stage):
         if not path or not inspect_frame(path,rows,event,stage)['profile']:
             return (None,paths) if paths else None
         paths.append(str(path))
-        values=[int(m[1]) for t,x,y in rows if 1600<=x<=1920 and 0<=y<=100
-                and (m:=re.fullmatch(r'(\d{1,3})\s*/\s*210',str(t).strip()))]
+        values=header_ratios(rows)
         # Use the shared crop/zoom retry on the header, never the home-page reader.
         if not values:
             from scan_retry_v1 import recover
             enlarged=recover(app,path,[],roi=(1600,0,1920,100))
-            values=[int(m[1]) for t,x,y in enlarged if 1600<=x<=1920 and 0<=y<=100
-                    and (m:=re.fullmatch(r'(\d{1,3})\s*/\s*210',str(t).strip()))]
+            values=header_ratios(enlarged)
         samples.append(values[0] if len(values)==1 else None)
         if len(samples)>1 and samples[-1] is not None and samples[-1]==samples[-2]:
-            return samples[-1],paths
+            return (samples[-1] if with_limit else samples[-1][0]),paths
     return None,paths
 
 
@@ -91,13 +92,14 @@ def drain(app,event,worker):
         app.log(f'[理智收口] {stage}：{reason}，不把剩余理智记为耗尽','WARN')
         return False
     if not allowed(app,event):return stop('任务范围或现场未确认')
-    on_detail=detail_balance(app,event,stage)
+    on_detail=detail_balance(app,event,stage,True)
     if on_detail is None:
         balance=read_balance(app,'activity_funded_before')
     else:
-        balance,paths=on_detail
+        ratio,paths=on_detail
+        balance,limit=ratio or (None,None)
         app._RUN_SUMMARY.setdefault('stamina_observations',{})['activity_funded_before']=dict(
-            phase='activity_funded_before',value=balance,max=210,verified=balance is not None,
+            phase='activity_funded_before',value=balance,max=limit,verified=balance is not None,
             source='current_target_detail',evidence=paths[-1],samples_evidence=paths)
         if balance is None:return stop('目标详情理智读数不一致，保留现场，未发起作战')
     nondecreasing=False
@@ -236,6 +238,7 @@ def boundary(app):
             return Result('partial','本轮刷取结算仍待核实，不从余额倒推完成',result.evidence,result.data)
         return result
     with ExitStack() as shared:
+        shared.enter_context(sanity_format(app))
         shared.enter_context(patch.object(app,'_run_full_event_steps',full))
         shared.enter_context(patch.object(farming,'farm',selected))
         # A selected module replaces the legacy main which normally installs

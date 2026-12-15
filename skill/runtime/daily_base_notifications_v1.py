@@ -36,7 +36,14 @@ def collect(app,claim_tasks=False):
     if app._maa_task_queue_running() is not False:row['reason']='queue_not_idle';return row
     from base_todo_signal_v1 import observe_home
     signal=getattr(app,'_base_closeout_observation',None)
-    if isinstance(signal,dict) and signal.get('status')=='pending' and signal.get('entry'):
+    first=getattr(app,'_base_verified_home',None)
+    if isinstance(first,dict) and first.get('frame') and first.get('items'):
+        # Consume exactly once within the UID-verified, no-input scope.
+        p,items=first.pop('frame'),first.pop('items')
+        signal=observe_home(app,first=(p,items))
+        row['verified_home_reused']=True
+        pos=signal.get('entry') or app.find_text(items,'基建',exact=True)
+    elif isinstance(signal,dict) and signal.get('status')=='pending' and signal.get('entry'):
         pos=signal['entry']  # same owner, no input since the fresh badge frame
     else:
         if not app.goto_main_menu():row['reason']='home_unverified';return row
@@ -50,46 +57,47 @@ def collect(app,claim_tasks=False):
         return row
     if not pos or app._maa_task_queue_running() is not False:row['reason']='base_entry_unread_or_busy';return row
     app.tap(*pos);app.wait(3)
-    p=app.shot('base_notify_before');items=app.ocr(p)
-    if not any('进驻总览' in str(t) or '控制中枢' in str(t) for t,*_ in items):row['reason']='base_page_unverified';return row
-    from base_todo_signal_v1 import native_bell
-    bell=native_bell(app,p) or bell_position(p)
-    # A credit toast can cover only the bell while the overview already
-    # looks ready. Observe again before letting the empty-page check run.
-    if not bell and (signal.get('status')=='pending' or any(
-            '获得信用点' in str(t) for t,x,y in items if x>1250 and y<270)):
-        row['occluded_or_unreadable']=str(p)
-        for i in range(2):
-            if app._maa_task_queue_running() is not False:row['reason']='queue_not_idle';return row
-            app.wait(1)
-            fresh=app.shot('base_notify_bell_recheck_'+str(i))
-            if not fresh or str(fresh)==str(p):continue
-            p=fresh;items=app.ocr(p)
-            if not any('进驻总览' in str(t) or '控制中枢' in str(t) for t,*_ in items):
-                row['reason']='base_page_unverified';return row
-            if any(w in str(t) for t,x,y in items for w in ('获得信用点','获得物资','确认升级','网络连接')):continue
+    from base_todo_signal_v1 import native_bell,drain_panel,panel_choices
+    bell=None;first_panel=None;last=None
+    for attempt in range(3):
+        if app._maa_task_queue_running() is not False:row['reason']='queue_not_idle';return row
+        if attempt:app.wait(.8)
+        p=app.shot('base_notify_before' if not attempt else f'base_notify_bell_recheck_{attempt-1}')
+        if not p or str(p)==last:continue
+        last=str(p);items=app.ocr(p)
+        if any('待办事项' in str(t) and x<280 and y>950 for t,x,y in items) and panel_choices(items)[0]:
+            first_panel=(p,items)
+            break
+        if not any('进驻总览' in str(t) or '控制中枢' in str(t) for t,*_ in items):
+            row['reason']='base_page_unverified'
+            continue
+        row.pop('reason',None)
+        covered=any(w in str(t) for t,x,y in items for w in ('获得信用点','获得物资','确认升级','网络连接'))
+        if not covered:
             bell=native_bell(app,p) or bell_position(p)
             if bell:break
-    row.update(before=str(p),bell=bell)
-    if not bell:row['reason']='notification_template_unverified';return row
-    if app._maa_task_queue_running() is not False:row['reason']='queue_not_idle';return row
-    app.tap(bell['x'],bell['y']);app.wait(2)
-    for i in range(12):
-        p=app.shot(f'base_notify_panel_{i}');items=app.ocr(p);text=' '.join(str(t) for t,*_ in items)
-        candidates=actions(items);row['steps'].append(dict(evidence=str(p),items=items,actions=candidates))
-        # Recognition stays in MAA's lower notification ROI. Never click
-        # one-key shift, drones, upgrades or arbitrary 'all' buttons.
-        if not candidates:
-            if not any(word in text for word in ('待办事项','线索交流','线索收集','干员休整','干员疲劳','暂无待办','暂无可领取')):
-                row['unconfirmed_panel_frame']=str(p)
-                row['reason']='notification_page_unknown';return row
-            row.update(complete=True,one_click_collectables_cleared=True,remaining_notifications_not_assumed_zero=True,final_panel=str(p))
-            break
-        chosen=candidates[0];app.tap(chosen[1],chosen[2]);app.wait(2)
-    else:row['reason']='notification_action_limit';return row
+        if not covered and signal.get('status')!='pending':break
+        row.setdefault('occluded_or_unreadable',str(p))
+    row.update(before=last,bell=bell)
+    if not first_panel:
+        if not bell:
+            row.setdefault('reason','notification_template_unverified')
+            return row
+        if app._maa_task_queue_running() is not False:row['reason']='queue_not_idle';return row
+        app.tap(bell['x'],bell['y']);app.wait(2)
+    if not drain_panel(app,row,actions,limited=getattr(app,'_evening_free_panel',False) is True,first=first_panel):
+        return row
     # MAA's documented blank exit region; only after this known panel.
-    app.tap(412,187);app.wait(2)
+    if app._maa_task_queue_running() is not False:
+        row.update(complete=False,reason='queue_not_idle');return row
+    if not row.get('panel_closed'):
+        app.tap(412,187);app.wait(2)
     row['home_verified']=app.goto_main_menu() is True
+    if not row['home_verified'] and app._maa_task_queue_running() is False:
+        from daily_home_state_v1 import home_anchors
+        check=app.shot('base_notify_return_verify')
+        row['home_verified']=home_anchors(app.ocr(check))
+        row['home_recheck']=str(check)
     row['complete']=bool(row['complete'] and row['home_verified'])
     app.log('✅ 基建通知中可一键收取项已检查；非一键通知不伪报为0' if row['complete'] else '⚠️ 基建通知回程未核验')
     return row

@@ -10,6 +10,7 @@ import unicodedata
 from unittest.mock import patch
 
 from ark_host.cooperation_v1 import atomic_json, read_message
+from event_store_compat_v1 import admitted as flow_admitted, compatibility
 
 CN=timezone(timedelta(hours=8))
 # Confirmed identities, not templates for other shops. Unknown events get an
@@ -95,10 +96,29 @@ def task_packet(app,run_id,now):
     flow=s.get('flow_target') or {}; e=s.get('event') or {}
     if not run_id or not re.fullmatch(r'[\w-]{1,120}',run_id) or flow.get('type')!='event' or not e.get('name') or key(flow.get('name'))!=key(e['name']):return None
     # Avoid replaying stages or using a failed run as authority for spending.
-    if (s.get('page_attention') or s.get('stamina_error') or s.get('stamina_flow_blocked')
+    attention=s.get('page_attention') or {}
+    optional=(isinstance(attention,dict) and attention.get('affected_scope')=='activity_signin'
+              and attention.get('blocks_daily') is False
+              and attention.get('status') in ('optional_activity_unverified','resolved_by_ai_recheck','resolved'))
+    if ((attention and not optional) or s.get('stamina_error') or s.get('stamina_flow_blocked')
             or (s.get('stamina_flow_control') or {}).get('status')=='blocked'):return None
     farm=e.get('farm') or {}; rewards=e.get('task_rewards') or {}
-    if farm.get('status') not in ('completed','stamina_exhausted') or rewards.get('status')!='completed':return None
+    if rewards.get('status')!='completed':return None
+    if farm.get('status') not in ('completed','stamina_exhausted'):
+        # No material run is required to spend already earned event currency.
+        # Explicitly failed farming, other seasons and stale checkpoints do not qualify.
+        progress=e.get('progress_navigation') or {}
+        if (farm or progress.get('event')!=e['name'] or not progress.get('event_start')
+                or progress.get('status') not in ('skipped_verified_completion','verified_current_completion')
+                or (s.get('event_section_plan') or {}).get('unresolved_notice')):return None
+        choices=(s.get('daily_stage_tip') or {}).get('active_side_stories') or []
+        current=[x for x in choices if key(x.get('name'))==key(e['name'])]
+        if len(current)!=1:return None
+        try:
+            start=datetime.fromisoformat(progress['event_start'])
+            if start.tzinfo is None:start=start.replace(tzinfo=CN)
+            if not (start==datetime.fromisoformat(current[0]['start_utc'])<=now):return None
+        except (TypeError,KeyError,ValueError):return None
     from account_progress_v1 import uid_from_items
     account_id=None
     # Reuse this daily owner's verified home frames. Cultivation is optional:
@@ -136,7 +156,9 @@ def prepare_packet(install,event_name,now,maa_version,run_id,account_id=None,*,c
         src=(install/'resource/tasks/MiniGame'/(task['id'].split('@')[1]+'.json') if task['kind']=='side'
              else install/'resource/tasks/Stages/base.json')
         digest=sha256()
-        for content in (str(maa_version).encode(),task['window_end'].encode(),
+        shop_task=task['kind']=='event_store'
+        version_key=b'finite-store-v3' if shop_task else str(maa_version).encode()
+        for content in (version_key,task['window_end'].encode(),
                         # The shop's actual calendar inputs (including stock_epoch and closing
                         # time) are already in task. News from other events isn't a new shop.
                         (json.dumps(['event-store-v2',client,event_name],ensure_ascii=False).encode()
@@ -146,6 +168,10 @@ def prepare_packet(install,event_name,now,maa_version,run_id,account_id=None,*,c
                 Path(__file__).with_name('tools').joinpath('maa_gui_control_v1.py').read_bytes(),
                 Path(__file__).with_name('event_shop_settlement_v1.py').read_bytes() if task['kind']=='event_store' else b''):
             digest.update(sha256(content).digest())
+        if shop_task:
+            digest.update(sha256(account_scope.encode()).digest())
+            for module in ('starlight_store_route_v1.py','starlight_store_close_v1.py'):
+                digest.update(sha256(Path(__file__).with_name(module).read_bytes()).digest())
         task['flow_sha256']=digest.hexdigest()
         progress=[account_scope,event_name,task['id'],task['window_end'],task.get('game_page'),task.get('identity')]
         if task['kind']=='event_store':progress.append(task.get('stock_epoch'))
@@ -154,9 +180,19 @@ def prepare_packet(install,event_name,now,maa_version,run_id,account_id=None,*,c
     fixed_sources=('daily_event_toolbox_v1.py','event_toolbox_gui_v1.py','event_shop_settlement_v1.py','tools/maa_gui_control_v1.py','config/event_toolbox_profiles.json')
     return dict(run_id=run_id,event=event_name,backend='MAA.exe',status='pending',tasks=tasks,
                 tested_sources={n:sha256((code_root/n).read_bytes()).hexdigest() for n in fixed_sources},
-                account_scope=account_scope,
+                account_scope=account_scope, store_compat=compatibility(install,client),
                 calendar_sha256=sha256(path.read_bytes()).hexdigest(),
                 next='当前 AI 在活动页核对 MAA 提示并使用官方 GUI，小游戏→补领活动奖励→活动商店；不重放关卡。')
+
+
+def daily_step_result(task, result):
+    """An observed zero is a skip for this run, never a season completion."""
+    row = dict(result, id=task['id'])
+    if (task.get('kind') == 'event_store' and row.get('status') == 'no_event_currency'
+            and row.get('submitted') is False and row.get('before')
+            and row.get('whole_store_empty') is False and not row.get('native_started')):
+        row.update(status='verified_skip', reason='no_event_currency')
+    return row
 
 
 def stage(app,run_id):
@@ -191,9 +227,7 @@ def stage(app,run_id):
         completed=read_message(Path(app.OUTPUT_DIR)/'daily_event_extras'/'completed'/(task['progress_key']+'.json'))
         if completed.get('progress_key')==task['progress_key'] and completed.get('scope_complete') is True:
             packet['results'].append(dict(id=task['id'],status='verified_skip',source=completed['run_id']));continue
-        admission=read_message(Path(app.OUTPUT_DIR)/'daily_event_extras'/'accepted'/(task['flow_sha256']+'.json'))
-        admitted=(admission.get('status')=='effect_verified' and admission.get('id')==task['id'] and
-                  admission.get('flow_sha256')==task['flow_sha256'])
+        admitted=flow_admitted(out.parent.parent,task,packet)
         if not reviewing and not admitted:
             packet['results'].append(dict(id=task['id'],status='requires_supervised_first_run'));continue
         if task['kind']=='event_store' and any(r.get('submitted') is True for r in packet['results']):
@@ -201,7 +235,7 @@ def stage(app,run_id):
                 if key(a.get('name'))==key(packet['event'])),{})}) is not True:
                 packet['results'].append(dict(id=task['id'],status='rewards_unverified'));break
         r=attempt(app,out.parent/('step-'+str(i)),packet['event'],task)
-        packet['results'].append(dict(r,id=task['id']));atomic_json(out,packet)
+        packet['results'].append(daily_step_result(task,r));atomic_json(out,packet)
         if r.get('submitted') is not False and r.get('gui_pid') and (r.get('native_return')!='completed' or app._maa_task_queue_running() is not False):
             summary['status']='needs_owner_reconciliation'
             return False  # never launch a second MAA queue over an unresolved submission

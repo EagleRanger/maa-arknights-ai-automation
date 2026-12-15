@@ -105,6 +105,15 @@ def seal_extras(v,summary):
         good=(base.get('status')=='applied_verified' and base.get('post_run_config_stable') is True
               and all(receipt.get(k) is True for k in ('config_loaded','products_verified','operator_rotation_verified','task_chain_completed')))
         v['steps']['base.333']=row('completed' if good else 'unverified','base_333.execution_receipt')
+    tabs=summary.get('extra_task_awards') or []
+    if tabs and 'Award' in v['selected_chains']:
+        last=tabs[-1]
+        status=last.get('status')
+        if last.get('deferred_tabs'):
+            v['optional']['deferred_task_tabs']=dict(status='planned',tabs=last['deferred_tabs'])
+        v['steps']['任务页额外奖励']=row('verified_skip' if status=='deferred' else
+            'completed' if status in ('verified_claim','no_visible_marks') else 'unverified','extra_task_awards',
+            detail=last.get('reason'),claimed=[item['tab'] for t in tabs for item in t.get('claims',[])])
     collection=summary.get('base_notification_cleanup')
     if isinstance(collection,dict) and 'complete' in collection:
         v['steps']['base.collect']=row('completed' if collection['complete'] is True else 'incomplete','base_notification_cleanup')

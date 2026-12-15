@@ -183,7 +183,7 @@ def report_addendum(plan_path,step):
 def resume_current_store(port,run):
     """Only the active one-store plan may re-enter after a prior day's debit clears."""
     from datetime import datetime
-    from daily_event_toolbox_v1 import CN, task_packet
+    from daily_event_toolbox_v1 import CN, task_packet, daily_step_result
     from ark_host.cooperation_v1 import atomic_json,read_message
     import event_toolbox_gui_v1 as gui
     if not getattr(port,'OUTPUT_DIR',None) or not isinstance(run,str) or not re.fullmatch(r'[0-9A-Za-z_-]{1,120}',run):
@@ -208,15 +208,14 @@ def resume_current_store(port,run):
     if (not current or current.get('event')!=prior.get('event') or current.get('tasks')!=tasks
             or current.get('account_scope')!=prior.get('account_scope')):
         return None
-    approved=read_message(out.parent.parent/'accepted'/(task['flow_sha256']+'.json'))
-    if (approved.get('status')!='effect_verified' or approved.get('id')!=task['id']
-            or approved.get('flow_sha256')!=task['flow_sha256']):
+    from event_store_compat_v1 import admitted
+    if not admitted(out.parent.parent,task,current):
         return None
     progress=read_message(out.parent.parent/'completed'/(task['progress_key']+'.json'))
     if progress.get('progress_key')==task['progress_key'] and progress.get('scope_complete') is True:
         row=dict(id=task['id'],status='verified_skip',source=progress['run_id'])
     else:
-        row=dict(gui.attempt(port,out.parent/'step-0',prior['event'],task),id=task['id'])
+        row=daily_step_result(task,gui.attempt(port,out.parent/'step-0',prior['event'],task))
     next_status='verified_skip' if row['status']=='verified_skip' else 'needs_effect_review'
     atomic_json(out,dict(prior,results=[row],status=next_status))
     summary=port._RUN_SUMMARY['event_toolbox_tail']=dict(status=next_status,evidence=str(out),event=prior['event'])
