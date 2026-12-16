@@ -674,8 +674,8 @@
     },
     {
       "path": "daily_event_toolbox_v1.py",
-      "bytes": 24624,
-      "sha256": "a060648159aabd76eeb3c41f1639e413809bdc479e2087c9157dbf18cab5035b"
+      "bytes": 25074,
+      "sha256": "626c077cf193438a695675fb741acd12adb4f2df0bdfeaed2ac549c060f6c274"
     },
     {
       "path": "daily_event_ui_v14.py",
@@ -1444,8 +1444,8 @@
     },
     {
       "path": "event_toolbox_gui_v1.py",
-      "bytes": 13818,
-      "sha256": "905ab6e0e81867175ed80c33af1b6a9b6b6878e639b9e98cc0476b1e47e1d2fd"
+      "bytes": 14444,
+      "sha256": "43732b8cf5230547d692cab6cc56d1d0db72993bf819587e37248aea14848a4a"
     },
     {
       "path": "event_ui_history.json",
@@ -1889,8 +1889,8 @@
     },
     {
       "path": "receiver_context_v1.py",
-      "bytes": 10460,
-      "sha256": "910c21f9149960d0027cca23a8ea6dc8cd439f7c2a4cf41f45dfc0ae115b0b04"
+      "bytes": 11547,
+      "sha256": "fff75ba4480bd728241f8ec3262c3631e714226196d97d3038cc00ff62d26677"
     },
     {
       "path": "receiver_farm_scope_v1.py",
@@ -1899,8 +1899,8 @@
     },
     {
       "path": "receiver_goals_v1.py",
-      "bytes": 19494,
-      "sha256": "12e68b752389cdb997aac3f1207ddd8533f2eb65d4c5728238e01e9b6ffd71a1"
+      "bytes": 19515,
+      "sha256": "a61da01fee8a2ed9b6595f6c145a0fb6197fa87b2a8c5da4b27f2010552f2da3"
     },
     {
       "path": "receiver_habits_v2.py",
@@ -1909,8 +1909,8 @@
     },
     {
       "path": "receiver_onboard_v1.py",
-      "bytes": 18333,
-      "sha256": "ea31c441a949c072ef31a4172ec56d341fae64d37350cc678a881fd8080a75b4"
+      "bytes": 18383,
+      "sha256": "842e31371d4ef80504cf9989a5bfd4ca9357f67704d6f66b429d2c61024c57ee"
     },
     {
       "path": "receiver_operations_v1.py",
@@ -3253,6 +3253,11 @@
       "sha256": "034b095237020e51b376ceee1a38ce41a804f2a71f27fe2f32c56d23949b2b43"
     },
     {
+      "path": "tests/test_stacked_store_header_v1.py",
+      "bytes": 4845,
+      "sha256": "8dec6821753b851b88bce684cf137cda63e00d97c018e15cf54a4533a8eeb4d9"
+    },
+    {
       "path": "tests/test_startup_sync_v1.py",
       "bytes": 3792,
       "sha256": "a6e2d8c11be004cf2deb84cac3a0c67c6556470107282405745040a61fd18658"
@@ -3289,8 +3294,8 @@
     },
     {
       "path": "tools/build_receiver_manifest_v1.py",
-      "bytes": 5943,
-      "sha256": "060c3baa3967227ab0e02ddeca087897a314beee5a5c265e26ad4638e58e6e8f"
+      "bytes": 5999,
+      "sha256": "4161aab409706a77c4313b1fe5b939ca776bdfbb117471b8158e8a24b80f445d"
     },
     {
       "path": "tools/chat_screenshot_preview.py",
@@ -3454,8 +3459,8 @@
     },
     {
       "path": "upgrade_bases_v2.json",
-      "bytes": 27414,
-      "sha256": "da34904b54eb0111822a5526b32ce5c3d920ac7f6e918ea8a233a682507a8f4d"
+      "bytes": 33069,
+      "sha256": "76111b3c7ef0f4559770a64588cb9def11a97fd1dbb28931a1852d240920c4fe"
     },
     {
       "path": "vector_copilot_requirements_v1.py",

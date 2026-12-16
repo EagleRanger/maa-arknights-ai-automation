@@ -14,7 +14,7 @@ from receiver_goals_v1 import compile_goal, goal_steps, menu
 CHANNELS={'官服':'com.hypergryph.arknights','B服':'com.hypergryph.arknights.bilibili'}
 TARGET='config/game_runtime_target_v1.json'
 EXPECTED=(OSError,ValueError,RuntimeError,KeyError,TypeError,ImportError,subprocess.SubprocessError)
-STANDARD='先核本周剿灭；按开放进度及库存安排活动、主线或材料，再做本机基建、公招、信用商店、任务领奖并收尾。只用现有理智；不附带凭证兑换、培养或限时商店消费。'
+STANDARD='先看本周剿灭和活动进度，已完成的不重打。按库存安排剩余理智，再收基建、做公招、逛信用商店、领任务奖励。默认不用药或源石，不花活动币和凭证，不做干员培养。'
 
 
 def survey(root, selected=None, android=None, maa_root=None):
@@ -152,7 +152,7 @@ def handoff(*, answers=None, selected=None, maa_root=None, root=setup.ROOT):
             prompt='这是此账号首次接入。请把下面的机器结果和完整能力转述给玩家，一条消息问齐；不要让玩家填写 JSON。',
             checklist=['确认实例、官服或B服和本地账号称呼（不收密码）',
                        '标准日常还是自选项目和顺序？包含换班才确认本人基建方案',
-                       '标准链是否加保全、限时小活动？只免费还是允许本期活动币换有限库存？其余兑换不默认开启',
+                       '标准日常要加保全吗？限时活动附加项：关（默认）／只领免费奖励／也让 MAA 自动用本期活动币兑换有限商品。不买无限商品。',
                        '缺软件只列清单还是请 AI 协助？本次仅配置还是通过后按此清单运行一次？'],
             standard_daily=STANDARD,
             answers=dict(confirmed=False,channel=None,account_key=None,

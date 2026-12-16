@@ -213,8 +213,8 @@ def stage(app,run_id):
     summary=app._RUN_SUMMARY['event_toolbox_tail']=dict(status='pending',evidence=str(out),event=packet['event'])
     print('ARK_EVENT_TOOLBOX '+json.dumps(dict(run_id=run_id,plan=str(out),event=packet['event']),
                                           ensure_ascii=False),flush=True)
-    # First use is an explicit supervised live check; no newly discovered upstream
-    # action gets unattended permission merely by appearing in the calendar.
+    # Unknown tools still need review. A player-authorized, compiled MAA
+    # finite store does not require an earlier purchase to prove permission.
     reviewing=os.environ.get('ARK_EVENT_TOOLBOX_VALIDATE')=='1'
     from event_toolbox_gui_v1 import attempt
     if prior.get('results'):return True  # interrupted/unknown submissions must be reconciled first
@@ -227,7 +227,12 @@ def stage(app,run_id):
         completed=read_message(Path(app.OUTPUT_DIR)/'daily_event_extras'/'completed'/(task['progress_key']+'.json'))
         if completed.get('progress_key')==task['progress_key'] and completed.get('scope_complete') is True:
             packet['results'].append(dict(id=task['id'],status='verified_skip',source=completed['run_id']));continue
-        admitted=flow_admitted(out.parent.parent,task,packet)
+        known_store=(task.get('kind')=='event_store' and task.get('id')=='SS@Store@Begin'
+                     and task.get('finite_only') is True and task.get('identity')
+                     and task.get('status')=='requires_live_validation'
+                     and getattr(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',False) is True
+                     and all(r.get('status') in ('verified_skip','effect_verified') for r in packet['results']))
+        admitted=known_store or flow_admitted(out.parent.parent,task,packet)
         if not reviewing and not admitted:
             packet['results'].append(dict(id=task['id'],status='requires_supervised_first_run'));continue
         if task['kind']=='event_store' and any(r.get('submitted') is True for r in packet['results']):

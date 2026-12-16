@@ -79,8 +79,26 @@ def daily_status(root,record,alive):
     result={k:farm[k] for k in ('stage','status','actual_runs','sanity_consumed') if k in farm}
     action=('readback_only' if shop.get('action')=='readback_only' else
             'verify_cleanup' if not clean else 'report' if complete else 'review_remaining')
+    store=shop.get('summary') or shop.get('next')
+    if paid and shop.get('items'):
+        from collections import Counter
+        counts=Counter()
+        for item in shop['items']:counts[item['item']]+=item['quantity']
+        store+=' 已兑换：'+'、'.join(f'{k} ×{v}' for k,v in counts.items())+'。'
+    elif shop.get('action')=='readback_only':
+        store=f"{shop.get('step') or '活动商店'}：付款结果待核对，只查原记录，不重复购买。"
+    elif not shop:
+        plan=read_message(out/'daily_event_extras'/run/'plan.json')
+        if plan.get('run_id')==run:
+            for line in plan.get('results') or []:
+                if line.get('id')!='SS@Store@Begin':continue
+                if (line.get('status')=='verified_skip' and line.get('reason')=='no_event_currency'
+                        and line.get('submitted') is False):
+                    store='活动币余额为 0，本次未兑换，不代表商店已清空。'
+                elif line.get('status')=='account_budget_not_enabled':
+                    store='按你的设置只领免费奖励，不花活动币。'
     return dict(row,status=manifest.get('status'),business_complete=complete,cleanup_verified=clean,
-                next_action=action,store=shop.get('summary') or shop.get('next'),result_channel=notice,
+                next_action=action,store=store,result_channel=notice,
                 activity=result,remaining=manifest.get('unfinished_steps') or manifest.get('remaining') or [])
 
 

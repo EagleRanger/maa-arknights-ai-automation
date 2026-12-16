@@ -32,39 +32,46 @@ def corner_balances(rows):
     return [int(key(t)) for t,x,y in rows if 1600<=x<=1920 and 0<=y<=145 and re.fullmatch(r'\+?\d{1,8}',key(t))]
 
 
+def _stock(labels):
+    return any(re.fullmatch(r'(?:剩余|库存|限购)[:：]?\d+(?:件|份)?',t)
+               or '售罄' in t or '已售完' in t for t in labels)
+
+
 def page_ready(task,rows):
-    labels=[r[0] for r in rows]
     if task['kind']=='side':
         page=task.get('game_page') or {}
         ready=key(page.get('ready_label'))
         return bool(ready and page.get('ready_quadrant')=='bottom_right' and
                     any(t==ready and x>=960 and y>=540 for t,x,y in rows))
     shop=task.get('identity') or {}
-    if task['kind']!='event_store' or not shop.get('currency') or not label_hits(rows,shop['name']):return False
-    finite=any((re.fullmatch(r'(?:剩余|库存|限购)[:：]?\d+(?:件|份)?',t) or
-                any(s in t for s in ('售罄','已售完'))) and y>=325 for t,_,y in rows)
-    if not finite:return False  # “剩余6天”/“剩余∞”不证明有有限库存
-    if any(key(shop['currency']) in t for t in labels):return True
-    # OS shop prints the currency as a pictogram, not its full depot name.
-    # The official event defines exactly one currency for this specific store.
-    # Require the event header + separate tab, exact announced closing minute,
-    # numeric balance in its own corner and real stock rows. No generic guess.
-    if not re.fullmatch(r'https://ak\.hypergryph\.com/news/\d+(?:\.html)?',shop.get('single_currency_source','')):return False
+    if (task['kind']!='event_store' or not shop.get('currency')
+            or not label_hits(rows,shop.get('name'))):return False
+    labels=[key(t) for t,_,_ in rows]
+    if any(w in t for t in labels for w in ('确认购买','确认兑换','购买数量','货币不足')):return False
+    # A lobby can show the store name AND currency. Require a shelf, not a
+    # particular banner, repeated title, product position or English spelling.
+    closing=[t for t in labels if '关闭时间' in t]
+    named=any(key(shop['currency']) in t for t in labels)
+    if not closing:return named and _stock(labels)
     from datetime import datetime,timedelta
     try:end=datetime.fromisoformat(shop['closes'])
-    except (KeyError,ValueError):return False
+    except (KeyError,ValueError,TypeError):return False
     if end.tzinfo is None:return False
     minute=(end-timedelta(seconds=1)).strftime('%Y/%m/%d%H:%M')
-    titles=label_hits(rows,shop['name'])
-    balance=corner_balances(rows)
-    # A reviewed English banner is *additional* evidence, never a substitute
-    # for the Chinese shop tab, exact season/date, finite stock or unique balance.
-    aliases={key(v) for v in shop.get('header_aliases',[]) if isinstance(v,str) and v.strip()}
-    header=any(x>=900 and y<=170 for x,y in titles) or any(
-        key(t) in aliases and 900<=x<=1510 and 95<=y<=218 for t,x,y in rows)
-    banner=header and any(x<900 and 175<=y<=325 for x,y in titles)
-    expiry=any('关闭时间' in t and minute in t and x>=900 and y<=325 for t,x,y in rows)
-    return bool(banner and expiry and len(balance)==1)
+    if not all(minute in t for t in closing) or len(corner_balances(rows))!=1:return False
+    if not named:
+        from daily_event_toolbox_v1 import PROFILES
+        source=shop.get('single_currency_source') or ''
+        if not re.fullmatch(r'https://ak\.hypergryph\.com/news/\d+(?:\.html)?',source):return False
+        # Icon-only shops: use the season's reviewed currency, not the icon's OCR.
+        records=read_message(PROFILES).get('seasons',{}).values()
+        matches=[r['shop'] for r in records if (r.get('shop') or {}).get('name')==shop['name']]
+        if matches or task.get('id')=='SS@Store@Begin':
+            if not any(all(s.get(k)==shop.get(k) for k in ('currency','closes','single_currency_source'))
+                       for s in matches):return False
+    # MAA's checked finite-only task owns inventory recognition and its stop
+    # at the unlimited pool. Legacy calls without that contract still need stock.
+    return (task.get('id')=='SS@Store@Begin' and task.get('finite_only') is True) or _stock(labels)
 
 
 def navigate(app,out,event,task):
@@ -73,9 +80,18 @@ def navigate(app,out,event,task):
     if not label:return None
     row,words=observe(app,out,'initial')
     if page_ready(task,words):return row
-    # If already inside a store but currency/stock was unreadable, do not tap a
-    # static heading, go back home or submit a purchase. The owner can inspect it.
-    if task['kind']=='event_store' and label_hits(words,label) and any(re.search('库存|限购|售罄|已售完',t) for t,_,_ in words):return None
+    if task['kind']=='event_store':
+        labels=[t for t,_,_ in words]
+        if any(any(w in t for w in ('确认购买','确认兑换','购买数量','货币不足')) for t in labels):return None
+        if label_hits(words,label) and (any('关闭时间' in t for t in labels) or _stock(labels)):
+            # A moving currency icon can briefly look like a second integer.
+            # Never tap the shelf title or navigate away to resolve it.
+            for i in range(2):
+                if len(corner_balances(words))==1:break
+                app.wait(1)
+                row,words=observe(app,out,'balance_recheck_'+str(i))
+                if page_ready(task,words):return row
+            return None
     route=(label,) if label_hits(words,label) else (event,label)
     for dest in route:
         hits=label_hits(words,dest)
