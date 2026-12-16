@@ -1,6 +1,15 @@
 {
   "schema": 1,
   "seasons": {
+    "未许之地|2026-12-16T04:00:00+08:00": {
+      "source": "https://ak.hypergryph.com/news/4912.html",
+      "shop": {
+        "name": "平流层售楼处",
+        "currency": "天空氧气瓶",
+        "single_currency_source": "https://ak.hypergryph.com/news/4912.html",
+        "closes": "2026-12-30T04:00:00+08:00"
+      }
+    },
     "星星不愿入睡|2026-12-02T12:00:00+08:00": {
       "source": "https://ak.hypergryph.com/news/4913.html",
       "shop": {

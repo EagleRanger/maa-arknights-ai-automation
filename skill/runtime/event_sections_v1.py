@@ -37,7 +37,119 @@ def project(activity, zone, stage):
                                      code=row['code'], difficulty=row.get('difficulty'),
                                      cost=row.get('apCost'), start=times.get('startTs'),
                                      end=times.get('endTs')))
+    _reset_objectives(activity, events)
     return events
+
+
+def _reset_objectives(activity, events):
+    """Keep the actual reset list with the dated season, not with its original map id."""
+    for family, source in activity['basicInfo'].items():
+        if family in events and source.get('isReplicate') is True:
+            events[family]['reset_missions'] = []
+    for mission in activity.get('missionData') or []:
+        event = events.get(mission.get('missionGroup')) if isinstance(mission,dict) else None
+        if event is not None and 'reset_missions' in event:
+            event['reset_missions'].append({k:mission.get(k) for k in ('id','template','param','sortId')})
+
+
+def reset_plan(candidate, story, root, at, *, live=False):
+    """Map only missions that explicitly require this season's stages, never all historical stars."""
+    from event_availability_v12 import exact_name
+    prefix = candidate['stage_prefix']
+    family = (candidate.get('phase_plan') or {}).get('family')
+    if not family:
+        return None
+    begin = datetime.fromisoformat(story['start_utc']).timestamp()
+    end = datetime.fromisoformat(story['expire_utc']).timestamp()
+    if not begin <= at.timestamp() < end:
+        return None
+
+    def matching(data):
+        return [(key,ev) for key,ev in data.get('events',{}).items()
+                if exact_name(ev['name'].removesuffix('·复刻'))==exact_name(story['name'])
+                and ev['start']==begin and ev['end']==end]
+
+    try:
+        data=json.loads(CACHE.read_bytes())
+    except (OSError,ValueError):
+        data={}
+    rows=matching(data)
+    if live and (root.parent/'MAA.exe').is_file() and (not rows or
+            (len(rows)==1 and 'reset_missions' not in rows[0][1])):
+        data=refresh(path=CACHE)
+        rows=matching(data)
+    if len(rows)!=1 or not rows[0][1].get('reset_missions'):
+        return None
+    season,info=rows[0]
+    if not season:
+        return None
+    stages={s['id']:s for s in info['stages']}
+    if len(stages)!=len(info['stages']):
+        return None
+    tiles=(root/'Arknights-Tile-Pos').resolve()
+    maps=[v for v in json.loads((tiles/'overview.json').read_text('utf-8-sig')).values()
+          if str(v.get('levelId','')).startswith('activities/'+family+'/')]
+    tasks=info['reset_missions']
+    if len({r['id'] for r in tasks})!=len(tasks) or not all(r['id'] for r in tasks):
+        return None
+    shortcut=any(s.get('stage')=='SSReopen-'+prefix for s in story.get('stages',[]))
+    index={(m.get('stageId'),m.get('code')) for m in maps}
+    validated=set()
+    targets, sections, costs, challenges, counts, stars = {}, {}, {}, [], [], []
+    for m in sorted(tasks,key=lambda r:r['sortId']):
+        p=m['param']
+        if m['template']!='CompleteStageAct' or not isinstance(p,list) or len(p)<3:
+            return None
+        if p[0]=='0':
+            # Cumulative clears do not introduce new replay actions.
+            if len(p)!=3 or not p[2].isdigit() or int(p[2])<=0 or not set(p[1].split('^'))<=stages.keys():
+                return None
+            counts.append(int(p[2]))
+            continue
+        if len(p)!=4 or p[0]!='1' or p[2]!='1' or p[3] not in ('2','3'):
+            return None
+        row=stages[p[1]]
+        code,cost=row['code'],row['cost']
+        match=re.fullmatch(re.escape(prefix)+r'-(?:(EX|S)-)?[1-9]\d*',code)
+        if (not match or type(cost) is not int or cost<=0 or not row['label']
+                or not row['zone'].startswith(season+'_zone')
+                or not row['start']<=at.timestamp()<row['end']):
+            return None
+        tab=(match[1] or 'normal').lower()
+        if sections.setdefault(tab,[row['label']])!=[row['label']] or costs.setdefault(code,cost)!=cost:
+            return None
+        sid=row['id']
+        if (sid,code) not in index:return None
+        if not shortcut and sid not in validated:
+            validate_tile(tiles,maps,row)
+            validated.add(sid)
+        if row['difficulty']=='NORMAL' and '#' not in sid:
+            target=targets.setdefault(code,dict(display=code,internal=sid,modes=['normal']))
+            if target['internal']!=sid:return None
+            if p[3]=='3' and code not in stars:stars.append(code)
+        elif row['difficulty']=='FOUR_STAR' and code in targets and sid==targets[code]['internal']+'#f#':
+            if code in challenges:return None
+            challenges.append(code)
+            targets[code].update(challenge_internal=sid,modes=['normal','challenge'])
+        else:return None
+    if not targets or 'normal' not in sections:return None
+    if not all(targets.get(s['display'],{}).get('internal')==s['internal']
+               for s in candidate['stages'] if re.fullmatch(re.escape(prefix)+r'-\d+',s['display'])):
+        return None
+    if not any(t in sections['normal'][0] for t in candidate['combat_keywords'] if t):
+        return None
+    ordinary=sorted(r['code'] for r in stages.values() if r['difficulty']=='NORMAL'
+                    and re.fullmatch(re.escape(prefix)+r'-\d+',r['code']))
+    return dict(candidate,kind='rerun',stages=list(targets.values()),first_clear_modes=[],
+                ordinary_map=ordinary,
+                replay_stages=list(targets),required_challenge_replays=challenges,
+                task_clear_targets=sorted(set(counts)),task_three_star_targets=stars,
+                sanity_costs=costs,section_keywords=sections,combat_keywords=sections['normal'],
+                task_claim_enabled=True,phase_plan=dict(family=family,season=season,revision=data['revision'],
+                    coverage='verified_reset_missions',mission_count=len(tasks),sections=[
+                    dict(name=label[0],status='open',opens_at=iso(begin),ends=iso(end)) for label in sections.values()]),
+                _source='MAA calendar + same-season reset missions + validated local maps',
+                _discovery_reason='本期重置任务已匹配；以实机任务页和复刻断点核实已完项')
 
 
 def refresh(revision=None, path=CACHE):
@@ -131,6 +243,9 @@ def add_sections(event, root, overview, family, now, story, live=False):
         if (root.parent/'MAA.exe').is_file():
             raise ValueError('推荐关与本期活动地图未唯一对应，需核对分区')
         return
+    if any(s.get('stage')=='SSReopen-'+prefix for s in story.get('stages',[])):
+        event['phase_plan']=dict(family=family,sections=[],coverage='rerun_calendar')
+        return  # Use the reset season, not first-clear expansion of the original map.
     data, revision, signal = catalog(root, family, event['name'], live)
     plan = event['phase_plan'] = dict(family=family, revision=revision, maa=signal,
                                        entry_hints=event['entry_keywords'], sections=[])

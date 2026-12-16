@@ -127,8 +127,16 @@ def home_award_probe(app,path,items):
             gray=cv2.cvtColor(left,cv2.COLOR_BGR2GRAY)
             ink=cv2.morphologyEx(gray,cv2.MORPH_TOPHAT,np.ones((11,11),np.uint8))
             if (bright.mean()>.25 or (bright & (ink>60)).mean()>.004
-                    or (gray<80).mean()>.05 or (cv2.Canny(gray,90,170)>0).mean()>.08):
+                    or (cv2.Canny(gray,90,170)>0).mean()>.08):
                 return None
+            dark=gray<80
+            if dark.mean()>.05:
+                # A portrait may enter the bottom of the rail. Only discount
+                # dark shapes attached to that boundary, never interior icons.
+                if dark.mean()>.08 or dark[:136].mean()>.01:return None
+                _,_,stats,_=cv2.connectedComponentsWithStats(dark.astype('uint8'))
+                if any(area>48 and (y<136 or y+h!=gray.shape[0]) for x,y,w,h,area in stats[1:]):
+                    return None
         return scores
     except (OSError,ValueError,cv2.error):
         return None

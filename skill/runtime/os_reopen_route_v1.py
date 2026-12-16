@@ -32,7 +32,7 @@ def calendar_identity(name,stories,at):
     return matches[0] if len(matches)==1 else None
 
 
-def fallback_route(name,row,root,at,previous):
+def fallback_route(name,row,root,at,previous,*,live=False):
     """Resolve a map prefix from the named row, never from a neighbouring event or a drop name."""
     from event_availability_v12 import discover_event as map_catalog
     codes=[str(s.get('stage','')) for s in row.get('stages',[]) if isinstance(s,dict)]
@@ -53,6 +53,12 @@ def fallback_route(name,row,root,at,previous):
         return previous if not rerun else dict(name=row['name'],kind='rerun',stage_prefix=prefix,stages=[],
             _discovery_status='metadata_unverified',_discovery_reason='已定位复刻日历；活动入口、篇章或本地地图仍待确认')
     if not rerun:return candidate
+    try:
+        from event_sections_v1 import reset_plan
+        ready=reset_plan(candidate,row,Path(root)/'resource',at,live=live)
+        if ready:return ready
+    except (OSError,ValueError,KeyError,TypeError,AttributeError,IndexError):
+        pass  # Keep the original scoped failure for unsupported or ambiguous tasks.
     # A shortcut such as “代理1~9关” supplies map evidence, not the reset mission list.
     return dict(candidate,kind='rerun',stages=[],first_clear_modes=[],replay_stages=[],
         _discovery_status='metadata_unverified',_discovery_reason=f'已识别复刻地图{prefix}及篇章，缺本期重置任务表；不套首通',
@@ -109,13 +115,31 @@ def profile(name,stories,root,now=None):
 @contextmanager
 def boundary(app):
     previous=app.discover_event
+    ready={}
     def discover(name,stories,maa_root,now=None):
         at=now or datetime.now(timezone.utc)
         row=calendar_identity(name,stories,at)
+        # One metadata join for this calendar row. Only a new season or
+        # changed resource index calls discovery again; never cache account state.
+        cache_key=None
+        if row and row.get('key')=='SSReopen':
+            from copy import deepcopy
+            from event_sections_v1 import CACHE
+            root=Path(maa_root)
+            sources=[root/'resource/Arknights-Tile-Pos/overview.json', root/'cache/resource/tasks/tasks.json',CACHE]
+            def stamp(p):
+                try:return p.stat().st_mtime_ns
+                except (OSError,AttributeError):return None
+            cache_key=(str(root),json.dumps(row,sort_keys=True),tuple(stamp(p) for p in sources))
+            if cache_key in ready:return deepcopy(ready[cache_key])
         if row and exact_name(row.get('name'))==NAME:
             try:event=profile(row['name'],[row],maa_root,at)
             except (KeyError,TypeError,ValueError,OSError):event=None
             if event:return event
         found=previous(name,stories,maa_root) if now is None else previous(name,stories,maa_root,now=now)
-        return fallback_route(name,row,maa_root,at,found) if row else found
+        event=fallback_route(name,row,maa_root,at,found,live=now is None) if row else found
+        if (cache_key is not None and event and event.get('kind')=='rerun'
+                and event.get('_discovery_status')=='ready_for_visual_navigation'):
+            ready[cache_key]=deepcopy(event)
+        return event
     with patch.object(app,'discover_event',discover):yield

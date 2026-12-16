@@ -1,5 +1,5 @@
 {
-  "version": "2.0.1",
+  "version": "2.0.2",
   "kind": "source-integrity-only",
   "files": [
     {
@@ -404,8 +404,8 @@
     },
     {
       "path": "config/event_toolbox_profiles.json",
-      "bytes": 1355,
-      "sha256": "a14af8885709cc68b4086809e15f22fe59e8c3c4030977806e1f375f5a650aac"
+      "bytes": 1695,
+      "sha256": "43b052e7ff4857337e9b5f268b06422cd6615b2c92069378b1129fba1deabbdb"
     },
     {
       "path": "config/game_runtime_target_v1.example.json",
@@ -1324,8 +1324,8 @@
     },
     {
       "path": "event_sections_v1.py",
-      "bytes": 17763,
-      "sha256": "4bbcf069b20b60f4899e894027d391a90f529ba0e86ff5680711aa61b717e1f8"
+      "bytes": 23962,
+      "sha256": "1bedc48b8c7a86f978a71a881d8646e0a83fe5cfb17a9efb44bf62028c4d220c"
     },
     {
       "path": "event_shop_settlement_v1.py",
@@ -1334,8 +1334,8 @@
     },
     {
       "path": "event_signin_discovery_v6.py",
-      "bytes": 15884,
-      "sha256": "959cde45093b056839919cbb67b81c679152a1881dfc39490a498d300d0c979f"
+      "bytes": 16357,
+      "sha256": "0e2b8e7382ca0ed126c008a20c37a243da00fdac89bfd28cfdaee1caf65074ae"
     },
     {
       "path": "event_signin_generic_v2.py",
@@ -1354,8 +1354,8 @@
     },
     {
       "path": "event_signin_lifecycle_v1.py",
-      "bytes": 8780,
-      "sha256": "34f69b810943378a73fdbfa62ddc6d5b2aeb391a5440798d72b5028da2d63e23"
+      "bytes": 10722,
+      "sha256": "94d2e359f5ba80ca185a93898c0e208850341a0612f268b9497d87417fd3a473"
     },
     {
       "path": "event_signin_manual_scope_v1.py",
@@ -1449,8 +1449,8 @@
     },
     {
       "path": "event_ui_history.json",
-      "bytes": 191,
-      "sha256": "09bd803346bce26baa4575f1d436fc7637d3c9f8dc9fbba1a8fb3b93aacb58e8"
+      "bytes": 310,
+      "sha256": "4fbac4fe736406048aadca6d3d70d5ee6d5a75cf51313a485b505b908f7ca6bb"
     },
     {
       "path": "event_wish_wall_v1.py",
@@ -1799,8 +1799,8 @@
     },
     {
       "path": "os_reopen_route_v1.py",
-      "bytes": 7128,
-      "sha256": "2978223d4bfc1a09f27fd91f32c51f77d61139c3c47af5ab3285c4a61ac51c6a"
+      "bytes": 8481,
+      "sha256": "5c2e586dbd8b49b9d4a2a3218e268239eacd5192530de25166cb77a7b9a0987c"
     },
     {
       "path": "owned_app_exit_v1.py",
@@ -3063,6 +3063,11 @@
       "sha256": "b330e63ae1b1b106ba72136fa586042af5a01652f03b0af2348b18529ef7afc8"
     },
     {
+      "path": "tests/test_activity_direct_v1.py",
+      "bytes": 4176,
+      "sha256": "bb3df6aa6b88b5624b24e8224a898d9c4c9e4d285aef4e3369c525a4820b0d73"
+    },
+    {
       "path": "tests/test_batch_signal_v1.py",
       "bytes": 8678,
       "sha256": "9178f24dc37e4d538f0981cf044f3c13fe1aea9702ad6f0ab4ab7744d7d7ca83"
@@ -3284,8 +3289,8 @@
     },
     {
       "path": "tools/build_receiver_manifest_v1.py",
-      "bytes": 5892,
-      "sha256": "7366bf548c4b5c33b71b0a3f4c97ee7d2784d6433bc896f52ba7ffb80f3267c4"
+      "bytes": 5943,
+      "sha256": "060c3baa3967227ab0e02ddeca087897a314beee5a5c265e26ad4638e58e6e8f"
     },
     {
       "path": "tools/chat_screenshot_preview.py",
@@ -3449,8 +3454,8 @@
     },
     {
       "path": "upgrade_bases_v2.json",
-      "bytes": 21759,
-      "sha256": "031f02c55f5191f3e8919d291cc9ffe26a2563dd1d9832243bc84a45e617d869"
+      "bytes": 27414,
+      "sha256": "da34904b54eb0111822a5526b32ce5c3d920ac7f6e918ea8a233a682507a8f4d"
     },
     {
       "path": "vector_copilot_requirements_v1.py",

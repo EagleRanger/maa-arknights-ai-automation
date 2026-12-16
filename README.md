@@ -6,11 +6,9 @@
 
 [下载最新版](https://github.com/EagleRanger/maa-arknights-ai-automation/releases/latest) · [查看支持的玩法](skill/references/capability-map.md) · [完整更新记录](CHANGELOG.md)
 
-## v2.0.1 主要更新
+## v2.0.2 主要更新
 
-- **活动分期**：结合 MAA 地图、开放时间和游戏提示检查新增关卡。普通和突袭分别核实，已完成的不重打。
-- **减少重复操作**：同关普通通过后优先接突袭；能确认作业仍然有效时，省去重复导入。
-- **版本兼容**：按账号实际理智上限读取，商店按本期货币、有限库存和已验证流程核对。支持从 v2.0.0 原地升级。
+针对复刻活动进行了对接优化。
 
 掉线自动接回已通过回放测试，仍待自然掉线实测。各功能的适用范围见[玩法入口表](skill/references/capability-map.md)。
 

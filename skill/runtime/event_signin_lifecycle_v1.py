@@ -55,6 +55,8 @@ def match_activity(label, rows):
 def activity_entries(items, rows):
     result = []
     for entry in OLD_ENTRIES(items):
+        if any(risk in entry['key'] for risk in ('补签','付费','花费','消耗')):
+            continue
         activity = match_activity(entry['key'], rows)
         # Unknown/new or ambiguous activities remain inspectable, never inherit
         # an older activity's expiry just because their labels say "sign-in".
@@ -119,8 +121,12 @@ def feedback(app, receipt, reason):
 
 
 def install(app):
+    # Reuse login's existing home observations. Never trigger a claim from
+    # inside OCR: wait for successful login and an idle queue, then re-read.
+    login = app.ensure_env
     handler = OLD_INSTALL(app)
     ensure = app.ensure_env
+    checked = set()
 
     @wraps(ensure)
     def scoped(*args, **kwargs):
@@ -135,7 +141,39 @@ def install(app):
             # Genuine unknown page/MAA/navigation errors retain the old guard.
             return original_attention(reason, *a, **k)
         with patch.object(app, '_event_page_attention', attention):
-            return ensure(*args, **kwargs)
+            try:
+                activities = load_windows()
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                activities = []
+            if any(w.get('state')=='active' and w.get('server','CN')=='CN' for w in activities):
+                app._RUN_SUMMARY.pop('signin_scan',None)
+                return ensure(*args, **kwargs)
+
+            day = discovery.game_day()
+            read = getattr(app,'ocr',None)
+            if day in checked or not callable(read):
+                return login(*args, **kwargs)
+            visible = False
+            def watch(*a, **k):
+                nonlocal visible
+                rows = read(*a, **k)
+                if rows and home_anchors(rows):
+                    visible = bool(activity_entries(rows,activities))
+                return rows
+
+            with patch.object(app,'ocr',watch):
+                ready = login(*args, **kwargs)
+            if not ready or not visible or app._maa_task_queue_running() is not False:
+                app._RUN_SUMMARY['signin_scan'] = dict(status='off',reason='no_active_window')
+                return ready
+            checked.add(day)
+            app._RUN_SUMMARY['signin_scan'] = dict(status='triggered',reason='visible_home_entry')
+            receipt = discovery.service(app,day=day)
+            app._RUN_SUMMARY.setdefault('event_signin_discovery',[]).append(receipt)
+            if receipt['status']!='checked':
+                attention('signin_discovery_'+receipt['reason'],
+                          observations=[dict(screenshot=p) for p in receipt.get('evidence',[])])
+            return ready and receipt.get('home_verified') is True
     app.ensure_env = scoped
     return handler
 

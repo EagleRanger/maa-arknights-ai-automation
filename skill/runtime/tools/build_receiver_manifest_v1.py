@@ -51,6 +51,7 @@ def build(root=ROOT):
                   'roguelike_growth_nodes_v2.py','blackflow_visual_v1.py','tests/test_latest_store_exit.py'})
     names.discard('receiver_project_route_v1.py')
     names.update({'event_sections_v1.py','event_ui_history.json','tests/test_event_sections_v1.py'})
+    names.add('tests/test_activity_direct_v1.py')
     names.update({'activity_sanity_format_v1.py','event_store_compat_v1.py','tests/test_activity_compat_v1.py'})
     names.update({'task_tab_awards_v1.py','tests/test_task_tab_awards_v1.py'})
     names.update({'copilot_event_pair_v1.py','copilot_mode_policy_v1.py'})
