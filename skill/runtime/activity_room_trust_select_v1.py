@@ -11,7 +11,17 @@ def ascending_arrow(path):
     from portable_resources_v1 import local_visual_path
     source = local_visual_path('trust_ascending')
     if source is None:
-        return False
+        # No personal capture needed: look for the cyan upward chevron below
+        # the trust label. The caller separately checks selection and values.
+        img=cv2.imdecode(np.fromfile(str(path),np.uint8),cv2.IMREAD_COLOR)
+        if img is None or img.shape[:2]!=(1080,1920):return False
+        color=cv2.cvtColor(img[60:90,1550:1600],cv2.COLOR_BGR2HSV)
+        mask=cv2.inRange(color,(85,120,100),(115,255,255))>0
+        if not 65<=mask.sum()<=340:return False
+        wings=[np.where(mask[:,x:x+10])[0] for x in (7,19,31)]
+        if min(len(w) for w in wings)<10:return False
+        left,tip,right=(float(w.mean()) for w in wings)
+        return tip+4<min(left,right) and abs(left-right)<4
     masks = []
     for index,p in enumerate((source, Path(path))):
         a = cv2.imdecode(np.frombuffer(p.read_bytes(), np.uint8), cv2.IMREAD_COLOR)

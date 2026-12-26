@@ -27,16 +27,7 @@ def findings(report, manifest):
     """Return observations, not an invented root cause or battle-win policy."""
     summary = report.get('run_summary') or {}
     rows = []
-    observed=summary.get('maa_observed_identity_change') or {}
-    if observed.get('from') and observed.get('to') and observed['from']!=observed['to']:
-        rows.append(dict(kind='maa_change_restrictions_review',scope='project_maintenance',blocks_daily=False,
-            evidence=deepcopy(observed),detail='实物版本或资源变更：核对官方公告、同版手册与 GUI 限制，更新既有能力索引，实测受影响流程。'))
-    for key in ('maa_update','maa_resource_update'):
-        update=summary.get(key) or {}
-        if not rows and isinstance(update,dict) and update.get('status') in ('recovered','updated','applied') and update.get('to') and update.get('from') != update['to']:
-            rows.append(dict(kind='maa_change_restrictions_review',scope='project_maintenance',blocks_daily=False,
-                evidence={k:update.get(k) for k in ('from','to','source')},
-                detail='核对该版公告、同版手册限制和索引差异；只复测受影响入口，真实效果未核不放行'))
+    # A new version is not a failure. Use actual tasks, outcomes and cleanup.
     if (manifest.get('business_complete') is not True
             or report.get('workflow_completed') is not True):
         rows.append(dict(kind='unfinished_workflow', detail='流程有未完成项，先区分业务、程序和记录问题',
@@ -96,7 +87,8 @@ def evaluate(report_path, manifest_path, *, root):
                   source_finished_at=manifest['finished_at'], findings=rows,
                   coverage_notes=reference.get('open_items', []),
                   coverage_notes_are_not_automatic_bugs=True,
-                  observations=dict(execution_timing=deepcopy(summary.get('execution_timing') or {}),
+                  observations=dict(maa_identity_change=deepcopy(summary.get('maa_observed_identity_change') or {}),
+                      execution_timing=deepcopy(summary.get('execution_timing') or {}),
                       recovered_login=deepcopy(summary.get('login_resource_retry') or {}),
                       home_corrections=deepcopy(summary.get('home_state_corrections') or []),
                       same_day_totals=deepcopy(report.get('same_game_day_verified_totals') or {}),
@@ -114,9 +106,30 @@ def evaluate(report_path, manifest_path, *, root):
     return publish(result, destination, root)
 
 
+def store_reconciled(result,root):
+    """Resolve a shop-only snapshot using the same terminal proof as the executor."""
+    rows=result.get('findings') or []
+    if not rows or not all(r.get('kind') in ('unfinished_workflow','outcome_attention')
+            and r.get('evidence')==['当期小游戏／有限库存商店尚待核实；不重打日常关卡']
+            for r in rows):
+        return False
+    from executor_turn_end_v1 import settled
+    from event_store_review_v1 import store_feedback
+    run=result['run_id']
+    paid=store_feedback(Path(root)/'outputs',run) or {}
+    return paid.get('status') in ('purchase_verified','no_debit_verified') and settled(Path(root),run)
+
+
 def publish(result, destination, root):
+    # Do not re-alert on a legacy update-only review or rewrite the receipt.
+    if result.get('findings') and all(row.get('kind') == 'maa_change_restrictions_review'
+                                      for row in result['findings']):
+        return dict(result, needs_project_review=False, status='reviewed_no_new_issue', findings=[])
     if result.get('needs_project_review') is not True:
         return result
+    if store_reconciled(result,root):
+        return dict(result,status='reviewed_after_store_reconciliation',needs_project_review=False,
+                    original_findings=result['findings'],findings=[],next_action='read_terminal_result')
     from event_page_guard_v1 import publish_page_attention
     path = publish_page_attention(root / 'outputs', result['run_id'], 'daily_post_run_review',
         'daily_post_run_review_needs_optimization', [dict(review=str(destination),

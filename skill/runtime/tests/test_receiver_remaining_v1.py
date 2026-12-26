@@ -27,6 +27,16 @@ def test_credit_toast_rechecks_bell_on_new_frame_without_navigation(monkeypatch)
               'clear':[('控制中枢',1200,153)],'panel':[('干员休整',190,910)]}[p])
     monkeypatch.setattr(notifications,'bell_position',lambda p:None)
     monkeypatch.setattr(detector,'native_bell',lambda _,p:dict(x=1808,y=140) if p=='clear' else None)
+    # A template hit alone cannot prove the bell isn't obscured. Supply
+    # real BGR pixels to the visibility check, including a dark counterexample.
+    import numpy as np
+    frame=np.zeros((1080,1920,3),dtype=np.uint8)
+    monkeypatch.setattr(detector,'image',lambda path,_:frame if path=='clear' else None)
+    bell=dict(x=1808,y=140)
+    assert not detector.visible_bell('clear',[],bell)
+    frame[112:168,1776:1840]=(230,144,14)
+    frame[130:150,1798:1818]=255
+    assert not detector.visible_bell('clear',[('获得信用点20',1700,130)],bell)
     out=notifications.collect(app)
     assert out['before']=='clear' and out['complete']
     assert app.tap.call_args_list==[call(1471,909),call(1808,140),call(412,187)]

@@ -15124,7 +15124,11 @@ def _run_maa_core_roguelike_once(params, timeout=3600):
         handle = core.AsstCreateEx(callback_ref, None)
         if not handle:
             raise RuntimeError("AsstCreateEx失败")
-        core.AsstSetInstanceOption(handle, 6, b"Bilibili")
+        # Receiver profiles bind one installed package; never assume the author's server.
+        client = {"com.hypergryph.arknights": b"Official",
+                  "com.hypergryph.arknights.bilibili": b"Bilibili"}[PKG]
+        # An optional hint on builds supporting key 6, not a launch condition.
+        core.AsstSetInstanceOption(handle, 6, client)
         core.AsstSetConnectionExtras(
             b"MuMuEmulator12", _maa_mumu_core_extras().encode("utf-8")
         )

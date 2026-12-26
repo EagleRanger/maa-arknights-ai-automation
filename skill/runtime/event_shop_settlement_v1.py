@@ -31,6 +31,14 @@ def resolved(folder,info):
     atomic_json(folder/'payment_resolution.json',info)
     if lock.is_file() and read_message(lock).get('step')==str(folder):
         lock.unlink()  # Original action + immutable game evidence remain in this step.
+    # Signal the same daily observer if the executor finished before accounting.
+    # This may only restore a listener, never submit a game or payment action.
+    root=folder.parents[3]
+    if root==Path(__file__).resolve().parent and info.get('status') in ('verified_no_debit','finite_purchase_verified'):
+        run=folder.parent.name
+        if re.fullmatch(r'daily-\d{8}-[\w-]+',run):
+            from executor_turn_end_v1 import arm
+            arm(root,run,existing=True)
 
 
 def read_stock(rows,names):

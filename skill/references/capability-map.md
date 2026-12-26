@@ -13,6 +13,7 @@
 | 保全派驻 | `sss` | [自动编队、战斗与周期奖励](sss-formation-bridge.md)连起来执行。 |
 | 肉鸽 / 生息演算 | `roguelike` / `reclamation` | 分清刷分、已有奖励和肉鸽加点，见[分主题参数](roguelike-rewards.md)。 |
 | 黑流探索 | `blackflow`（只查说明） | [按实际状态走 MAA](roguelike-mode-and-extension.md#blackflow-entry)；不以银凇替代，不把新开流程用于未结旧档。 |
+| 机械师精二（测试中） | `mechanist` | [查看解锁条件和特勤经验领取](roguelike-rewards.md#机械师精二与特勤经验)。只查条件不自动开局，日常领特勤经验不要求先做这个专项。 |
 | 卫戍积分 / 策略角标 | `stronghold` / `stronghold-badges`（查说明）；实操走 MAA 桌面版 → 卫戍协议 → 刷分 / 刷角标 | [默认活动主题、入口和验收](stronghold-protocol.md)；接收端自动衔接尚未放行。 |
 | 悖论模拟 | `paradox` | [单名或清理全部已开放未通者](paradox-simulation.md)，不附带培养。 |
 | 技能专精 / 干员模组 | `training` / `module`；`training-status`（只查说明） | [按账号选择](operator-and-voucher-interfaces.md)。只查专精计划或进度不启动培养。模组默认一阶。 |

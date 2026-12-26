@@ -66,9 +66,10 @@ def daily_status(root,record,alive):
         return dict(row,status='running',next_action='wait')
     shop=store_feedback(out,run) or {}
     paid=shop.get('status')=='purchase_verified'
+    accounted=paid or shop.get('status')=='no_debit_verified'
     clean=manifest.get('cleanup_verified') is True
-    complete=bool((manifest.get('business_complete') is True or paid and settled(root,run))
-                  and not (shop and not paid) and not manifest.get('error')
+    complete=bool((manifest.get('business_complete') is True or accounted and settled(root,run))
+                  and not (shop and not accounted) and not manifest.get('error')
                   and not manifest.get('remaining') and not manifest.get('unfinished_steps'))
     notice=read_message(d/'turn_end_result.json').get('status')
     if not notice:
@@ -80,11 +81,12 @@ def daily_status(root,record,alive):
     action=('readback_only' if shop.get('action')=='readback_only' else
             'verify_cleanup' if not clean else 'report' if complete else 'review_remaining')
     store=shop.get('summary') or shop.get('next')
-    if paid and shop.get('items'):
+    if paid and shop.get('items') and not all('pack' in x for x in shop['items']):
+        # Infinite material summaries already report the actual item count.
         from collections import Counter
         counts=Counter()
-        for item in shop['items']:counts[item['item']]+=item['quantity']
-        store+=' 已兑换：'+'、'.join(f'{k} ×{v}' for k,v in counts.items())+'。'
+        for item in shop['items']:counts[item['item']]+=item['quantity']*item.get('pack',1)
+        store=(store or '')+' 已兑换：'+'、'.join(f'{k} ×{v}' for k,v in counts.items())+'。'
     elif shop.get('action')=='readback_only':
         store=f"{shop.get('step') or '活动商店'}：付款结果待核对，只查原记录，不重复购买。"
     elif not shop:
@@ -95,9 +97,20 @@ def daily_status(root,record,alive):
                 if (line.get('status')=='verified_skip' and line.get('reason')=='no_event_currency'
                         and line.get('submitted') is False):
                     store='活动币余额为 0，本次未兑换，不代表商店已清空。'
-                elif line.get('status')=='account_budget_not_enabled':
+                elif line.get('status')=='account_budget_not_enabled' or (
+                        line.get('status')=='verified_skip' and line.get('submitted') is False
+                        and line.get('reason')=='account_budget_not_enabled'):
                     store='按你的设置只领免费奖励，不花活动币。'
-    return dict(row,status=manifest.get('status'),business_complete=complete,cleanup_verified=clean,
+                elif (line.get('status')=='verified_skip' and line.get('submitted') is False
+                        and line.get('reason')=='no_affordable_offer'):
+                    stop=line.get('stop') or {}
+                    balance,price=stop.get('before'),stop.get('minimum_eligible_price')
+                    if type(balance) is int and type(price) is int and 0<=balance<price:
+                        store=f"剩余 {balance} 枚活动币，当前可换商品最低 {price} 枚，已保留余额。"
+                    else:
+                        store='没有符合当前兑换规则且买得起的商品，已保留活动币。'
+    status='completed' if complete and clean and accounted else manifest.get('status')
+    return dict(row,status=status,manifest_status=manifest.get('status'),business_complete=complete,cleanup_verified=clean,
                 next_action=action,store=store,result_channel=notice,
                 activity=result,remaining=manifest.get('unfinished_steps') or manifest.get('remaining') or [])
 

@@ -35,6 +35,10 @@ def _purchase(path,step):
     folder=path.parent/f'step-{step}';proof=folder/'payment_resolution.json'
     if not proof.is_file():return None
     row=json.loads(proof.read_bytes());effect=records[0].get('verified_effect') or {}
+    if effect.get('kind')=='infinite_material':
+        from event_infinite_store_v1 import payment
+        if row.get('verified_effect')!=effect:return None
+        return payment(path,step)
     if (packet.get('run_id')!=path.parent.name or row.get('run_id')!=packet['run_id'] or
             row.get('status')!='finite_purchase_verified' or row.get('verified_effect')!=effect or
             effect.get('kind')!='finite_purchase' or effect.get('currency')!=task['identity']['currency']):return None
@@ -86,6 +90,42 @@ def cleared_prior_payment(folder, packet, step, task, record):
         return None
 
 
+def _staged_skip(plan,record,folder):
+    """Read a sealed zero-debit proof. Do not clear other steps or open another offer."""
+    from hashlib import sha256
+    from event_shop_settlement_v1 import store_lock
+    folder=Path(folder).resolve()
+    proof=folder/'payment_resolution.json'
+    if not proof.is_file() or len(plan['tasks'])!=1 or len(plan['results'])!=1:return None
+    if (folder.parent/'supervised_continuation.json').exists():return None
+    payment=json.loads(proof.read_bytes())
+    if payment.get('reason')=='finite_scan_only':
+        from starlight_store_close_v1 import scan_only
+        if not scan_only(folder):return None
+        return dict(status='no_debit_verified',summary=(
+            f"{payment['identity']['name']}：本次扫描无成交，{payment['currency']}余额 {payment['after']}，未扣款。"),
+            items=[],run_id=plan['run_id'],evidence=str(proof))
+    if payment.get('status')!='verified_no_debit' or payment.get('reason')!='underfunded_staged_offer':return None
+    lock,task=store_lock(folder)
+    if lock.exists() and json.loads(lock.read_bytes()).get('step')==str(folder):return None
+    raw=json.loads((folder/'action.json').read_bytes())
+    if (record.get('status') not in ('verified_skip','gui_submitted_effect_pending')
+        or payment.get('run_id')!=plan['run_id'] or payment.get('currency')!=task['identity']['currency']
+        or payment.get('items')!=[] or payment.get('total_spent')!=0
+        or payment.get('whole_store_empty') is not False or not payment.get('item')
+        or not (0<=payment['before']==payment['after']<payment['price'])
+        or raw.get('taskid')!=payment.get('taskid') or raw.get('gui_pid')!=payment.get('gui_pid')
+        or raw.get('native_return')!='completed' or not raw.get('native_started') or not raw.get('submitted')
+        or raw.get('node_counts')!={'Purchase':1} or raw.get('trace_truncated')
+        or raw.get('node')!=task['id'] or any(raw.get(k)!=record.get(k) for k in ('taskid','before','after','gui_pid'))
+        or [k for k,v in raw.get('store_trace',[])]!=['ClickItem','Purchase','Underfunded']):return None
+    files=[Path(raw[k]).resolve() for k in ('before','after')]+[folder/'staged_offer_recheck.png']
+    if (any(p.parent!=folder for p in files) or len(set(files))!=3 or
+            payment.get('evidence')!=[sha256(p.read_bytes()).hexdigest() for p in files]):return None
+    text=f"{task['identity']['name']}：{payment['item']}需要{payment['price']}，余额{payment['after']}，本次未成交、未扣款。"
+    return dict(status='no_debit_verified',summary=text,items=[],run_id=plan['run_id'],evidence=str(proof))
+
+
 def store_feedback(outputs,run_id):
     if not isinstance(run_id,str) or not re.fullmatch(r'[\w-]{1,120}',run_id):return None
     p=Path(outputs)/'daily_event_extras'/run_id/'plan.json'
@@ -100,6 +140,9 @@ def store_feedback(outputs,run_id):
             rows=[r for r in packet.get('results',[]) if r.get('id')==task['id']]
             if len(rows)!=1:continue
             state=rows[0].get('status')
+            if state in ('gui_submitted_effect_pending','verified_skip'):
+                no_debit=_staged_skip(packet,rows[0],p.parent/f'step-{i}')
+                if no_debit:return no_debit
             if state not in ('prepared','queue_not_idle','effect_verified','requires_supervised_first_run','needs_review','balance_unverified',
                              'gui_submitted_effect_pending','prior_payment_needs_readback','submission_unknown'):continue
             cleared=cleared_prior_payment(p.parent,packet,i,task,rows[0])
@@ -162,7 +205,16 @@ def report_addendum(plan_path,step):
     task=packet['tasks'][step]
     if task.get('kind')!='event_store':return None
     receipt=_purchase(path,step)
-    if not receipt:return None
+    if not receipt:
+        run=packet.get('run_id')
+        if not isinstance(run,str) or not re.fullmatch(r'daily-\d{8}-[\w-]+',run):return None
+        receipt=store_feedback(path.parents[2],run) or {}
+        if receipt.get('status')!='no_debit_verified':return None
+        out=path.parents[2]/f'daily_report_{run}.store.md'
+        body='## 活动商店结算\n\n'+receipt['summary']+'\n\n仅代表本次未扣款，不代表全店售罄。\n'
+        if not out.exists():
+            with out.open('x',encoding='utf8') as f:f.write(body)
+        return out
     row=next(r for r in packet['results'] if r['id']==task['id'])
     run=row['verified_effect'].get('predecessor_run_id') or packet['run_id']
     if not isinstance(run,str) or not re.fullmatch(r'daily-\d{8}-[\w-]+',run):return None
@@ -170,7 +222,7 @@ def report_addendum(plan_path,step):
     if store_feedback(outputs,run)!=receipt:return None  # never attach by date alone
     out=outputs/f'daily_report_{run}.store.md'
     body=('## 活动商店结算\n\n'+receipt['summary']+'\n\n'+
-          '、'.join(f"{b['item']} ×{b['quantity']}" for b in receipt['items'])+
+          '、'.join(f"{b['item']} ×{b['quantity']*b.get('pack',1)}" for b in receipt['items'])+
           '。\n\n仅确认上述兑换，不代表全店售罄或整日日常完成。\n')
     if not out.is_file() or out.read_text(encoding='utf8')!=body:
         from tempfile import NamedTemporaryFile
@@ -212,11 +264,15 @@ def resume_current_store(port,run):
     if not admitted(out.parent.parent,task,current):
         return None
     progress=read_message(out.parent.parent/'completed'/(task['progress_key']+'.json'))
-    if progress.get('progress_key')==task['progress_key'] and progress.get('scope_complete') is True:
+    from event_infinite_store_v1 import dispatch
+    pool=dispatch(port,out.parent/'step-0',prior['event'],task,prior_cleared=True)
+    if pool is not None:
+        row=daily_step_result(task,pool)
+    elif progress.get('progress_key')==task['progress_key'] and progress.get('scope_complete') is True:
         row=dict(id=task['id'],status='verified_skip',source=progress['run_id'])
     else:
         row=daily_step_result(task,gui.attempt(port,out.parent/'step-0',prior['event'],task))
-    next_status='verified_skip' if row['status']=='verified_skip' else 'needs_effect_review'
+    next_status=row['status'] if row['status'] in ('verified_skip','effect_verified') else 'needs_effect_review'
     atomic_json(out,dict(prior,results=[row],status=next_status))
     summary=port._RUN_SUMMARY['event_toolbox_tail']=dict(status=next_status,evidence=str(out),event=prior['event'])
     if (row.get('submitted') is not False and row.get('gui_pid')
@@ -232,12 +288,12 @@ def boundary(app,run_id):
     existing=box.stage
     def stage(port,rid):
         from starlight_store_close_v1 import collect_new,settle
-        with collect_new() as orders:
+        with collect_new(defer_basket=True) as orders:
             result=resume_current_store(port,rid)
             if result is None:result=existing(port,rid)
-        for folder,task,raw in orders:
+        for folder,task,raw,observed in orders:
             try:
-                settle(port,folder,task,raw)
+                settle(port,folder,task,raw,observed)
             except (OSError,ValueError,KeyError,TypeError) as exc:
                 port.log('商店收尾需核对原回执：'+str(exc)+'；不重新提交','WARN')
             if json.loads((folder.parent/'plan.json').read_bytes()).get('status')=='effect_verified':

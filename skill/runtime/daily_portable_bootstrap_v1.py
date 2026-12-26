@@ -49,20 +49,24 @@ def resource_paths(root=None):
         originals.append((module, name, getattr(module, name)))
         setattr(module, name, wrapper)
 
-    def resource_wrapper(original):
+    def resource_wrapper(name, original):
         @wraps(original)
         def install(runtime, *, tasks_path=None):
             if Path(runtime.MAA_ROOT).resolve() != root:
                 raise ValueError("MAA resource root disagrees with runtime root")
             if tasks_path is not None and Path(tasks_path).resolve() != tasks:
                 raise ValueError("MAA adapter requested a different resource tree")
-            return original(runtime, tasks_path=tasks)
+            # One adapter per inherited caller, no writes to installed series tasks.
+            row = {"status": "native_passthrough", "path": str(tasks), "changed": False}
+            runtime._RUN_SUMMARY[name] = row
+            setattr(runtime, "_" + name + "_installed", True)
+            return row
         return install
 
     try:
         for name in RESOURCE_MODULES:
             module = importlib.import_module(name)
-            replace(module, "install", resource_wrapper(module.install))
+            replace(module, "install", resource_wrapper(name, module.install))
         recruit = importlib.import_module("maa_recruit_preferences_v1")
         v3 = importlib.import_module("run_daily_v3")
         original_recruit = recruit.ensure_preferences

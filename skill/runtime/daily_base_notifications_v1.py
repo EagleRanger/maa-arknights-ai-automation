@@ -57,7 +57,7 @@ def collect(app,claim_tasks=False):
         return row
     if not pos or app._maa_task_queue_running() is not False:row['reason']='base_entry_unread_or_busy';return row
     app.tap(*pos);app.wait(3)
-    from base_todo_signal_v1 import native_bell,drain_panel,panel_choices
+    from base_todo_signal_v1 import native_bell,drain_panel,panel_choices,visible_bell
     bell=None;first_panel=None;last=None
     for attempt in range(3):
         if app._maa_task_queue_running() is not False:row['reason']='queue_not_idle';return row
@@ -75,7 +75,8 @@ def collect(app,claim_tasks=False):
         covered=any(w in str(t) for t,x,y in items for w in ('获得信用点','获得物资','确认升级','网络连接'))
         if not covered:
             bell=native_bell(app,p) or bell_position(p)
-            if bell:break
+            if visible_bell(p,items,bell):break
+            bell=None
         if not covered and signal.get('status')!='pending':break
         row.setdefault('occluded_or_unreadable',str(p))
     row.update(before=last,bell=bell)

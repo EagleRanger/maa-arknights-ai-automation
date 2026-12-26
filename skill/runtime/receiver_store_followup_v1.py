@@ -90,7 +90,8 @@ def run(session, inputs, context, previous):
     meta=origin.get('run_summary') or {}
     event=inputs['event']
     now=datetime.now(CN)
-    if (inputs.get('finite_only') is not True or source!=origin.get('run_id')
+    pool=inputs.get('include_infinite') is True and inputs.get('finite_only') is False
+    if ((inputs.get('finite_only') is not True and not pool) or source!=origin.get('run_id')
             or origin.get('cleanup_verified') is not True or not origin.get('finished_at')
             or origin.get('status')!='partial_or_blocked' or origin.get('existing_sanity_only') is not True
             or (meta.get('game_runtime_target') or {}).get('package')!=app.PKG
@@ -157,7 +158,20 @@ def run(session, inputs, context, previous):
         return blocked('控制权或队列已变化')
     from starlight_store_route_v1 import boundary
     import event_toolbox_gui_v1 as gui
-    with boundary(rid):
+    from starlight_store_close_v1 import collect_new
+    with boundary(rid),collect_new():
+        if pool:
+            from event_infinite_store_v1 import dispatch
+            result=dispatch(app,folder/'step-0',event,task)
+            if result is None:return blocked('无限池未启用或本期有限库存未核清')
+            packet.update(status=result['status'],results=[dict(result,id=task['id'])])
+            atomic_json(path,packet)
+            if result['status']=='verified_skip':
+                return Result('skipped',result['reason'],(str(path),),dict(skip_verified=True))
+            checked=store_feedback(root,rid) or {}
+            if result['status']=='effect_verified' and checked.get('status')=='purchase_verified':
+                return Result('succeeded',checked['summary'],(str(path),),dict(reviewed=checked))
+            return Result('partial','无限池待核，不重投',(str(path),),dict(store_review_required=True))
         result=gui.attempt(app,folder/'step-0',event,task)
     packet.update(status='needs_effect_review',results=[dict(result,id=task['id'])])
     atomic_json(path,packet)

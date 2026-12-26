@@ -32,13 +32,17 @@ def fresh(tmp_path,monkeypatch):
         return dict(python=sys.executable,mumu_root=str(tmp_path/'MuMu'),instances=[row],missing={})
     monkeypatch.setattr(ob,'survey',machine)
     monkeypatch.setattr(ark,'ROOT',tmp_path)
+    # The default argument of setup.configured was bound at import time.
+    # Keep first-use checks isolated even when run from an installed copy.
+    from functools import partial
+    monkeypatch.setattr(setup,'configured',partial(setup.configured,root=tmp_path))
     monkeypatch.setattr(setup,'preflight',lambda *a,**k:{'status':'PASS','game_actions':0})
     return tmp_path
 
 
 def answers(root,**kw):
     card=ob.handoff(root=root)['answers']
-    return dict(card,confirmed=True,account_key='我的测试号',channel='B服',daily=['startup','recruit','award'])|kw
+    return dict(card,confirmed=True,account_key='我的测试号',channel='B服',daily=['startup','recruit','award'],event_extras='off')|kw
 
 
 def test_trade_first_is_a_real_choice_not_an_inferred_preference(fresh):
@@ -68,6 +72,25 @@ def test_read_only_card_has_real_goals_and_no_implicit_choices(fresh):
     assert 'blackflow-resume' not in {g['id'] for g in card['capabilities']}
     assert all(g.get('callable') is False for g in card['capabilities'] if g['id'].startswith('stronghold'))
     assert set(fresh.rglob('*'))==before
+
+
+def test_standard_daily_defaults_to_auto_exchange_but_custom_and_legacy_choices_do_not(fresh):
+    card=ob.handoff(root=fresh)
+    assert card['answers']['event_extras']=='auto'
+    assert '普通日不换龙门币' in card['activity_exchange_boundary']
+    rel='config/my-base.json'
+    save(fresh/rel,{'plans':[{'rooms':{'manufacture':[{}, {}, {}],'trading':[{}, {}, {}]}} for _ in range(4)]})
+    profile,_=ob.choices(answers(fresh,daily='standard',base_plan=rel,event_extras='auto'),ob.survey(),fresh)
+    assert profile['auto_event_currency'] is True
+    assert profile['allow_finite_event_currency'] is True
+    minimal=answers(fresh,daily='standard',base_plan=rel)
+    minimal.pop('event_extras')
+    assert ob.choices(minimal,ob.survey(),fresh)[0]['auto_event_currency'] is True
+    for old in ('free','finite','off'):
+        p,_=ob.choices(answers(fresh,daily='standard',base_plan=rel,event_extras=old),ob.survey(),fresh)
+        assert p['auto_event_currency'] is False
+    with pytest.raises(ValueError,match='附加开关'):
+        ob.choices(answers(fresh,event_extras='auto'),ob.survey(),fresh)
 
 
 @pytest.mark.parametrize('cmd',[['run','daily'],['init'],['check','--task','daily'],['sequence','--plan','not-run','--output','outputs/unstarted']])
@@ -161,7 +184,8 @@ def test_plain_run_selects_standard_explains_options_then_runs_once_if_ready(fre
     @contextmanager
     def seam(data,checked,main=None,operations=()):
         assert main is None and 'daily_modules' not in data and data['base_plan']==path
-        assert data['enable_event_toolbox_in_daily'] is False and data['allow_finite_event_currency'] is False
+        assert data['enable_event_toolbox_in_daily'] is True and data['allow_finite_event_currency'] is True
+        assert data['auto_event_currency'] is True
         yield lambda:calls.append('daily.full') or 0
     monkeypatch.setattr(setup,'assembled',seam)
     assert ark.main(['run','daily'])==0 and calls==['daily.full']
@@ -181,7 +205,7 @@ def test_plain_request_multiple_instances_or_unconfirmed_base_never_autostarts(f
     monkeypatch.setattr(ob,'survey',two)
     s=ob.standard_request(root=fresh)
     assert not s['can_start'] and not (fresh/setup.BINDING).exists()
-    assert s['answers']['daily']=='standard' and s['answers']['event_extras']=='off'
+    assert s['answers']['daily']=='standard' and s['answers']['event_extras']=='auto'
     assert not any('保全' in text or '兑换' in text for text in s['required_from_player'])
 
 

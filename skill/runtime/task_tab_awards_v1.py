@@ -9,7 +9,7 @@ import numpy as np
 
 TABS=('日常任务','周常任务','主线任务','特勤任务')
 EXTRAS=('主线任务',)
-DEFERRED=('特勤任务',)  # Detection only. XP limits and breakthroughs are not ordinary claims.
+DEFERRED=('特勤任务',)  # Remains deferred outside the standard, opted-in daily.
 CENTERS=(863,1161,1458,1756)
 RISK=('确认','取消','购买','兑换','支付','消耗','解锁高级','补签','网络异常','正在连接','是否','充值')
 ALL=('收集全部','全部收集','领取全部','全部领取','一键领取')
@@ -31,6 +31,46 @@ def orange(bgr,index):
     return False
 
 
+def home_task(frame, *, returning=False):
+    """MAA can return home before Award completes. Inspect only a marked task card."""
+    from daily_home_state_v1 import home_anchors
+    from operator_home_labels_v1 import is_home
+    if not frame:return None
+    rows=frame['rows']
+    img=frame['image']
+    if (img is None or img.shape[:2]!=(1080,1920) or
+            not (home_anchors(rows) or is_home(rows))):return None
+    if any(any(k in clean(t) for k in RISK+('获得物资','获得奖励','提示','连接中'))
+           for t,_,_ in rows):return None
+    hits=[(int(x),int(y)) for t,x,y in rows if clean(t)=='任务' and 1000<x<1370 and 800<y<1050]
+    if returning:return True
+    if len(hits)!=1:return None
+    x,y=hits[0]
+    if min(1390,x+260)-(x+85)<95:return None
+    # Relative to the observed task label. Exclude the adjacent base notification.
+    hsv=cv2.cvtColor(img[y-87:y+48,x+85:min(1390,x+260)],cv2.COLOR_BGR2HSV)
+    mask=cv2.inRange(hsv,(4,140,175),(26,255,255))
+    # The counter joins the orange rule above the label. Its inner ring
+    # survives even when full-frame OCR misses the number.
+    contours,_=cv2.findContours(mask,cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)
+    boxes=[cv2.boundingRect(c) for c in contours if cv2.contourArea(c)>60]
+    if (np.mean(hsv[:,:,2]>155)>.65 and any(w>=60 for _,_,w,_ in boxes)
+            and all(h<=26 for _,_,_,h in boxes)):
+        return dict(point=hits[0],marked=False)
+    rings=[(l,t,w,h) for c in contours for l,t,w,h in [cv2.boundingRect(c)]
+           if 44<=w<=82 and 46<=h<=82 and .65<w/h<1.45
+           and .12<=cv2.contourArea(c)/(w*h)<=.58]
+    if len(rings)!=1:
+        # A clean white edge can split the ring into two contours. In that
+        # case require one actual digit within the colored badge, not the rule.
+        numbers=[(int(u)-x-85,int(v)-y+87) for t,u,v in rows
+                 if re.fullmatch(r'[1-9]\d?',clean(t)) and x+110<u<min(1380,x+240) and y-65<v<y+30]
+        if len(numbers)!=1:return None
+        a,b=numbers[0]
+        if cv2.countNonZero(mask[b-20:b+20,a-20:a+20])<660:return None
+    return dict(point=hits[0],marked=True)
+
+
 def task_bar(bgr,items):
     if bgr is None or bgr.shape[:2]!=(1080,1920):return None
     words=[(clean(t),x,y) for t,x,y in items]
@@ -44,7 +84,8 @@ def task_bar(bgr,items):
         if len(hits)!=1:return None
         points[tab]=hits[0]
         hue=cv2.cvtColor(bgr[74:97,cx-34:cx+34],cv2.COLOR_BGR2HSV)
-        if cv2.countNonZero(cv2.inRange(hue,(88,130,125),(110,255,255)))>=90:
+        if (cv2.countNonZero(cv2.inRange(hue,(88,130,125),(110,255,255)))>=90
+                or (tab=='特勤任务' and cv2.countNonZero(cv2.inRange(hue,(18,130,125),(33,255,255)))>=90)):
             selected.append(tab)
         if i>=2 and orange(bgr,i):marked.append(tab)
     if len(selected)!=1:return None
@@ -110,6 +151,26 @@ def collect(app,available,receipt):
         app.wait(1.3)
         return True
     frame=read('before')
+    entered=False
+    home_frame=None
+    if frame and not frame['bar']:
+        home=home_task(frame)
+        if not home:
+            app.wait(.45)
+            frame=read('before_recheck')
+            home=home_task(frame) if frame and not frame['bar'] else None
+        if home:
+            receipt['home_task_badge']=home['marked']
+            if not home['marked']:
+                receipt.update(status='no_visible_marks',initial_tabs=[],deferred_tabs=[])
+                return receipt
+            home_frame=frame
+            if not act(home['point'],'open_tasks'):return stop('task_entry_not_sent')
+            entered=True
+            frame=read('opened')
+            if frame and not frame['bar']:
+                app.wait(.5)
+                frame=read('opened_recheck')
     if not frame or not frame['bar']:return stop('task_page_not_verified')
     bar=frame['bar']
     receipt['initial_tabs']=bar['marked']
@@ -137,6 +198,40 @@ def collect(app,available,receipt):
             return stop('tab_still_pending')
         receipt['claims'].append(dict(receipt.pop('pending_claim'),after=frame['path']))
     if any(t in EXTRAS for t in frame['bar']['marked']):return stop('remaining_marks')
+    policy=getattr(app,'_mechanist_daily',None)
+    if not policy and receipt['deferred_tabs']:
+        receipt['special_disabled']=True
+    from mechanist_training_v1 import Visit,free_reward
+    limited=any((item.get('special_reward') or {}).get('status')=='limit_deferred'
+                for item in app._RUN_SUMMARY.get('extra_task_awards',[]))
+    if policy and not limited and ('特勤任务' in frame['bar']['marked'] or free_reward(frame)):
+        receipt['target']='特勤任务'
+        visit=Visit(app,available,receipt,policy['folder'],policy.get('uid'))
+        if home_frame:
+            visit.home(home_frame)
+            frame=visit.select(frame)
+        else:
+            frame=visit.tasks(visit.move(frame,'back'))
+        receipt['special_reward']=visit.result
+        frame=visit.daily_reward(frame)
+        if visit.result['status'] in ('experience_verified','no_visible_claim'):
+            receipt['deferred_tabs']=[]
+        if not frame['bar']:
+            receipt['returned_home']=True
+            entered=False
+    if entered:
+        if not available():return stop('task_return_owner_changed')
+        receipt['actions'].append(dict(kind='return_home',before=frame['path']))
+        if app.back() is False:return stop('task_return_not_sent')
+        app.wait(1)
+        frame=read('returned')
+        if not home_task(frame,returning=True):
+            app.wait(.5)
+            frame=read('return_recheck')
+            if not home_task(frame,returning=True):return stop('task_return_unverified')
+        receipt['returned_home']=True
+    if (receipt.get('special_reward') or {}).get('status')=='claim_control_unverified':
+        return stop('claim_control_unverified')
     receipt.update(status='verified_claim' if receipt['claims'] else
                    'deferred' if receipt['deferred_tabs'] else 'no_visible_marks')
     return receipt

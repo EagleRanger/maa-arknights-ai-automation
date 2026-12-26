@@ -15,6 +15,7 @@ class Capability:
 
 
 TASKS = (
+    Capability('goal.mechanist', '机械师特勤经验与免费精二，额外开局须明确指定', 'receiver_operations_v1:extra', maturity='testing'),
     Capability('goal.event', '活动推进目标的内部编排', 'receiver_operations_v1:extra'),
     Capability('goal.event_farm', '活动刷取目标的内部编排', 'receiver_operations_v1:extra'),
     Capability('goal.base', '基建管理目标的内部编排', 'receiver_operations_v1:extra'),
@@ -129,6 +130,9 @@ def validate(task, inputs):
     if task not in BY_ID:
         raise ValueError('没有这个任务；运行 python ark.py list 查看现有功能：' + task)
     row = BY_ID[task]
+    if task=='goal.mechanist' and (not isinstance(inputs,dict) or set(inputs)-{'attempt'}
+            or type(inputs.get('attempt',False)) is not bool):
+        raise ValueError('机械师专项只接受布尔值 attempt；默认不开局')
     if row.route == 'extension':
         raise ValueError('这是扩展/待接入接口，不冒称自动执行：' + row.implementation + '；' + row.notes)
     if not isinstance(inputs, dict):
@@ -138,11 +142,12 @@ def validate(task, inputs):
     missing = [name for name in row.inputs if name not in inputs]
     if missing:
         raise ValueError('本任务缺参数：' + ', '.join(missing))
-    if task=='activity.finite_store' and (set(inputs) not in (set(row.inputs),set(row.inputs)|{'closed_source','receipt_sha256'})
+    pool=inputs.get('include_infinite') is True and inputs.get('finite_only') is False
+    if task=='activity.finite_store' and (set(inputs)-({'include_infinite'} if pool else set()) not in (set(row.inputs),set(row.inputs)|{'closed_source','receipt_sha256'})
             or ('closed_source' in inputs and (
                 not re.fullmatch(r'outputs/[A-Za-z0-9_-]+/receipt\.json',str(inputs['closed_source']))
                 or not re.fullmatch(r'[A-Fa-f0-9]{64}',str(inputs['receipt_sha256']))))
-            or inputs['finite_only'] is not True
+            or (inputs['finite_only'] is not True and not pool)
             or not re.fullmatch(r'daily-[0-9]{8}-[\w-]+',str(inputs['source_run_id']))
             or not re.fullmatch(r'\d{6,12}',str(inputs['uid']))
             or not all(isinstance(inputs[k],str) and inputs[k].strip() for k in ('event','shop','currency'))):

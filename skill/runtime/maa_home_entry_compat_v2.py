@@ -30,7 +30,11 @@ def ensure(root):
         path=root/'resource/tasks/UiTheme'/(file+'.json')
         if not path.is_file():continue
         raw=path.read_bytes();tasks=json.loads(raw.decode('utf-8-sig'))
-        original=tasks[task]['template']
+        entry=tasks.get(task)
+        if not isinstance(entry,dict):continue
+        original=entry.get('template')
+        if not (isinstance(original,str) or isinstance(original,list) and original
+                and all(isinstance(t,str) for t in original)):continue
         templates=[original] if isinstance(original,str) else original
         target=root/'resource/template/UiTheme/CodexHome2791'/name
         target.parent.mkdir(parents=True,exist_ok=True)
@@ -50,10 +54,13 @@ def ensure(root):
     if glyph is None or not installed.is_file() or v1.sha(glyph)!=v1.sha(installed):
         return records  # Never register a missing/unverified compatibility template.
     path=root/'resource/tasks/UiTheme/SwitchTheme.json'
+    if not path.is_file():return records
     raw=path.read_bytes();tasks=json.loads(raw.decode('utf-8-sig'))
-    task=tasks['SwitchTheme@ToggleSettingsMenu']
+    task=tasks.get('SwitchTheme@ToggleSettingsMenu')
+    if not isinstance(task,dict):return records
     if 'template' not in task:
         backup=ROOT/'outputs/maa_resource_backups'/('SwitchTheme.implicit-v2.'+hashlib.sha256(raw).hexdigest()[:16]+'.json')
+        backup.parent.mkdir(parents=True,exist_ok=True)
         if not backup.exists():shutil.copy2(path,backup)
         task['template']=[v1.OLD,v1.NEW]
         path.write_text(json.dumps(tasks,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')

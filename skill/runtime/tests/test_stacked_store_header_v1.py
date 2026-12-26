@@ -77,3 +77,18 @@ def test_daily_store_feedback_is_for_the_player(tmp_path):
         atomic_json(plan,dict(run_id=run,results=[dict(id='SS@Store@Begin',status=state,
             reason='no_event_currency',submitted=False)]))
         assert word in read({})['store']
+    atomic_json(plan,dict(run_id=run,results=[dict(id='SS@Store@Begin',status='verified_skip',
+        reason='no_affordable_offer',submitted=False,stop=dict(before=24,minimum_eligible_price=25))]))
+    assert '24' in read({})['store'] and '25' in read({})['store']
+    atomic_json(out/'run_manifests'/(run+'.json'),dict(run_id=run,status='partial_or_blocked',
+        finished_at='2026-12-24T12:30:00+08:00',cleanup_verified=True))
+    empty=dict(status='no_debit_verified',summary='余额 265，未扣款。')
+    with patch('executor_turn_end_v1.settled',return_value=True):
+        row=read(empty)
+        assert row['next_action']=='report' and row['business_complete'] and row['status']=='completed'
+        assert row['manifest_status']=='partial_or_blocked'
+        basket=read(dict(status='purchase_verified',summary='无限池：龙门币×40。',
+                         items=[dict(item='龙门币',quantity=2,pack=20)]))
+        assert basket['store']=='无限池：龙门币×40。'
+    with patch('executor_turn_end_v1.settled',return_value=False):
+        assert not read(empty)['business_complete']

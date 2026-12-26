@@ -88,3 +88,55 @@ def test_real_click_path_window_pinned_until_reservation(monkeypatch,changed):
         else:assert route.gui.click_start(app,'活动商店',reserve)==8
     app._find_real_maa_window.assert_not_called()
     assert reserve.call_count==invoke.call_count==int(not changed)
+
+
+@pytest.mark.parametrize('case',[
+    'owned','preexisting','other_vm','two_roots','pid_reused','popup','small',
+    'not_minimized','recycled_handle','gone','no_record'])
+def test_minimized_manager_uses_restore_bounds_without_foreground(tmp_path,monkeypatch,case):
+    import sys
+    from pathlib import Path
+    import pywintypes
+    # Replay a minimized top-level root and a full-size *owned* Qt tool window.
+    app=NS(BASE=tmp_path,MUMU_CLI=tmp_path/'mumu-cli.exe',MAA_CONFIG=tmp_path,MAA_PATH='maa')
+    app._atomic_write_json=lambda path,value: atomic_json(Path(path),value)
+    root=dict(pid=11,hwnd=71,title='MuMu模拟器',visible=True,enabled=True,owner=0,width=157,height=25)
+    popup=dict(root,hwnd=72,owner=71,width=860,height=580)
+    rows=[root,popup]
+    if case=='popup':rows=[popup]
+    if case=='two_roots':rows.append(dict(root,pid=12,hwnd=73))
+    born=[100.5]
+    visible=[case=='preexisting']
+    procs=[NS(pid=11,create_time=lambda:born[0]),NS(pid=12,create_time=lambda:101)]
+    def placement(hwnd):
+        if case=='gone':raise pywintypes.error(1400,'GetWindowPlacement','closed')
+        rect=(531,250,700,310) if case=='small' else (531,250,1396,833)
+        return (0,2,(-16000,-16000),(-1,-1),rect)
+    monkeypatch.setitem(sys.modules,'win32gui',NS(IsIconic=lambda h:case!='not_minimized',
+                                                  GetWindowPlacement=placement))
+    monkeypatch.setitem(sys.modules,'win32process',NS(GetWindowThreadProcessId=lambda h:
+                       (1,12 if h==73 or case=='recycled_handle' else 11)))
+    monkeypatch.setattr(shutdown,'windows',lambda _:rows if visible[0] else [])
+    monkeypatch.setattr(shutdown,'processes',lambda _:procs[:2 if case=='two_roots' else 1] if visible[0] else [])
+    calls=[]
+    def cli(*args,**kw):
+        calls.append(args)
+        if 'launch' in args:visible[0]=True
+        if args==('main','close'):visible[0]=False
+        info=dict(error_code=0,is_process_started=case=='other_vm',is_android_started=False)
+        return NS(returncode=0,stdout=json.dumps({'0':info}))
+    app._run_mumu=cli
+    t=iter([1,5])
+    monkeypatch.setattr(shutdown,'time',NS(time=lambda:100,monotonic=lambda:next(t)))
+    if case=='no_record':
+        visible[0]=True
+    else:
+        with shutdown.boundary(app):
+            app._run_mumu('control','--vmindex','0','launch')
+    if case=='pid_reused':born[0]+=3
+    result=shutdown.close_manager(app)
+    assert calls.count(('main','close'))==int(case=='owned')
+    assert (result=='exited')==(case=='owned')
+    if case=='other_vm':assert result=='shared_in_use'
+    if case in ('preexisting','no_record','pid_reused'):assert result=='not_owned'
+    if case not in ('other_vm','pid_reused'):assert not shutdown.manager_record(app).exists()

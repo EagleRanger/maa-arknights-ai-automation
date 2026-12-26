@@ -110,3 +110,48 @@ def test_special_only_never_visits_or_claims():
     assert result['status']=='deferred' and result['deferred_tabs']==['特勤任务']
     assert not result['claims'] and not result['actions']
     a.tap.assert_not_called()
+
+
+def home(marked=True):
+    image=np.full((1080,1920,3),230,dtype=np.uint8)
+    colour=(0,94,255)
+    cv2.line(image,(1100,820),(1330,833),colour,7)
+    if marked:
+        cv2.circle(image,(1325,852),36,colour,-1)
+        cv2.circle(image,(1325,852),29,(230,230,230),-1)
+        cv2.circle(image,(1325,852),24,colour,-1)
+    rows=[('任务',1133,873),('基建',1470,909),('仓库',1791,930),('采购中心',1200,737),
+          ('终端',1460,222),('公开招募',1510,756)]
+    if marked:rows.append(('3',1325,852))
+    return image,rows
+
+
+@pytest.mark.parametrize('case',['clean','special','normal','transition','busy','dialog','wrong_page'])
+def test_after_award_home_is_not_a_task_page_or_permission_to_claim(case):
+    first=home(case!='clean')
+    if case=='dialog':first[1].append(('确认购买',960,590))
+    screens=[first, page(1,[3]) if case!='normal' else page(1,[2])]
+    if case=='transition':screens.insert(1,home())
+    if case=='wrong_page':screens=[first,home(),home()]
+    if case=='normal':screens.extend([page(2,[2],'收集全部'),page(2)])
+    screens.append(home(False))
+    a,read=runner(screens)
+    a.back=Mock()
+    if case=='busy':a._maa_task_queue_running=Mock(side_effect=[False,False,True])
+    if case=='dialog':a,read=runner([first,first]);a.back=Mock()
+    with patch.object(tabs,'observe',read):
+        r=tabs.after_award(a,identity='one')
+        assert tabs.after_award(a,identity='one') is r
+    if case=='clean':
+        assert r['status']=='no_visible_marks' and not r['actions']
+    elif case in ('busy','dialog','wrong_page'):
+        assert r['status']=='needs_review' and not r['claims']
+        assert a.tap.call_count==int(case=='wrong_page')
+        a.back.assert_not_called()
+    else:
+        assert r['returned_home'] and a.tap.call_args_list[0]==call(1133,873)
+        a.back.assert_called_once_with()
+        if case=='normal':
+            assert r['status']=='verified_claim' and a.tap.call_count==3
+        else:
+            assert r['status']=='deferred' and a.tap.call_count==1 and not r['claims']

@@ -306,7 +306,8 @@ def player_inputs(args):
 
 def main(argv=None):
     from receiver_context_v1 import integration, current
-    extension=integration(ROOT)
+    tokens=sys.argv[1:] if argv is None else argv
+    extension=None if tokens and tokens[0]=='onboard' and any(s.split('=')[0]=='--explain' for s in tokens) else integration(ROOT)
     parser = argparse.ArgumentParser(description='明日方舟公共接口；不带子命令只显示帮助，不启动游戏')
     subs = parser.add_subparsers(dest='command')
     subs.add_parser('current',help='只读当前安装的进度、原会话及下一步；不启动游戏')
@@ -314,6 +315,9 @@ def main(argv=None):
     p.add_argument('--stage',help='查本账号指定关的私人打法；仅建议，不执行')
     p.add_argument('--layer',choices=('normal','challenge','hard'))
     p.add_argument('--set',dest='changes')
+    p.add_argument('--trust-rotation',choices=('builtin','merge','existing','off'),help='信赖轮换：内置、结合个人方案、沿用、关闭')
+    p.add_argument('--mechanist',choices=('builtin','existing','off'),help='当前特勤干员免费领奖：内置、沿用、关闭；不增加日常战斗')
+    p.add_argument('--builtin-slots',nargs='+',help='结合个人方案时仅接管指定位置：rooms chief B1 B2 B3 B4')
     p.add_argument('--apply',action='store_true')
     if extension:extension.register(subs)
     p=subs.add_parser('list', help='列出玩家目标；参数和示例按需 describe')
@@ -325,6 +329,7 @@ def main(argv=None):
     p = subs.add_parser('init', help='按本机配置生成可运行绑定；不覆盖用户修改、不启动游戏')
     p.add_argument('--profile')
     p = subs.add_parser('onboard', help='首次接入：只读盘点、一次确认；不启动游戏')
+    p.add_argument('--explain',nargs='?',const='daily',metavar='目标',help='仅说明默认逻辑、本机选择及相关功能；不探测设备')
     p.add_argument('--mumu-root',help='仅非标准目录或多套 MuMu 时填写')
     p.add_argument('--maa-root',help='仅未找到或有多套 MAA 时，指定已有 MAA.exe 或安装目录；不用复制')
     p.add_argument('--apply',metavar='确认单.json',help='只应用玩家已确认的选择；不覆盖已有账号')
@@ -381,6 +386,15 @@ def main(argv=None):
         from receiver_habits_v2 import command,stage_card
         if args.layer and not args.stage:raise ValueError('请同时指定 --stage')
         change=setup.read(args.changes) if args.changes else None
+        if args.mechanist:
+            if args.changes or args.stage or args.trust_rotation:raise ValueError('请单独确认机械师的处理方式')
+            change={'mechanist':args.mechanist}
+        if bool(args.builtin_slots)!=(args.trust_rotation=='merge'):
+            raise ValueError('结合个人方案时用 --builtin-slots 明确内置负责的位置，其他模式不传')
+        if args.trust_rotation:
+            if args.changes or args.stage:raise ValueError('轮换方式请与其他偏好分开确认')
+            choice=dict(mode='merge',builtin=args.builtin_slots) if args.builtin_slots else args.trust_rotation
+            change={'trust_rotation':choice}
         if args.changes and not isinstance(change,dict):raise ValueError('修改必须是 JSON 对象')
         emit(stage_card(ROOT,args.stage,args.layer or 'normal',change,apply=args.apply)
              if args.stage else command(ROOT,change,apply=args.apply))
@@ -388,6 +402,12 @@ def main(argv=None):
     if args.command=='plan':
         task,v=compile_goal(args.task,player_inputs(args));validate(task,v)
         result=dict(task=task,inputs=v,game_actions=0)
+        if task=='daily.full' and (ROOT/setup.BINDING).is_file():
+            from receiver_habits_v2 import rotation
+            raw=setup.read(setup.bound_profile(ROOT,setup.read(ROOT/setup.BINDING)))
+            result['trust_rotation']=rotation(ROOT,raw)
+            from receiver_habits_v2 import mechanist
+            result['mechanist']=mechanist(ROOT,raw)
         if task in ('mainline.stage','resource.farm','activity.stage') and v.get('stage') and (ROOT/setup.BINDING).is_file():
             from receiver_habits_v2 import stage_card
             card=stage_card(ROOT,v['stage'],v.get('layer','normal'))
@@ -426,6 +446,10 @@ def main(argv=None):
         value=transfer(args.installed,args.old_zip,args.new_zip,apply=args.apply)
         emit(value);return 0 if value['status'] in ('review_before_apply','already_current','updated_preserving_local_data') else 2
     if args.command == 'onboard':
+        if args.explain is not None:
+            if args.apply or args.maa_root or args.mumu_root:raise ValueError('说明模式不接受配置或应用参数')
+            from receiver_onboard_v1 import explain
+            emit(explain(ROOT,args.explain));return 0
         from receiver_onboard_v1 import handoff
         answers=setup.read(args.apply) if args.apply else None
         if args.apply and not isinstance(answers,dict):raise ValueError('确认单须为 JSON 对象')

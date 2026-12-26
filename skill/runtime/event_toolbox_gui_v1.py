@@ -74,13 +74,60 @@ def page_ready(task,rows):
     return (task.get('id')=='SS@Store@Begin' and task.get('finite_only') is True) or _stock(labels)
 
 
+def _terminal_event(app,out,words,event,*,exchange=False):
+    """An event title is a target only on the terminal, never on the home screen."""
+    from daily_medal_home_recovery_v1 import is_home
+    from event_map_reuse_v1 import _clear_navigation, _terminal, terminal_card, AmbiguousNavigation
+    if is_home(words) or not _terminal(words):
+        if not is_home(words):
+            if app.goto_main_menu() is not True:return None
+            _,words=observe(app,out,'at_home')
+        points=label_hits(words,'终端')
+        if not is_home(words) or len(points)!=1 or not _clear_navigation(words):return None
+        app.tap(*points[0])
+        words=None
+    for n in range(3):
+        if words is None:
+            app.wait(1)
+            _,words=observe(app,out,'store_terminal_'+str(n))
+        if not _clear_navigation(words):return None
+        if is_home(words):
+            words=None
+            continue
+        try:point=terminal_card(words,event,strict=True,exchange=exchange)
+        except AmbiguousNavigation:return None
+        if point:return point
+        words=None
+    return None
+
+
+def open_lobby(app,out,words,event,task,label):
+    """Shared terminal -> lobby step for claims and shop navigation."""
+    from daily_medal_home_recovery_v1 import is_home
+    from event_map_reuse_v1 import _terminal
+    point=_terminal_event(app,out,words,event,exchange=bool(task.get('exchange_window')))
+    if not point:return None
+    app.tap(*point)
+    for attempt in range(3):
+        app.wait(1)
+        row,words=observe(app,out,'nav_'+str(len(event))+'_'+str(attempt))
+        if not is_home(words) and not _terminal(words) and (page_ready(task,words) or label_hits(words,label)):
+            return row,words
+
+
 def navigate(app,out,event,task):
     # No guessed coordinates, gameplay input, global back loop, or currency substitution.
     label=(task.get('identity') or {}).get('name') if task['kind']=='event_store' else (task.get('game_page') or {}).get('entry_label')
     if not label:return None
+    from daily_medal_home_recovery_v1 import is_home
+    from event_map_reuse_v1 import _terminal, _clear_navigation
     row,words=observe(app,out,'initial')
-    if page_ready(task,words):return row
-    if task['kind']=='event_store':
+    home=is_home(words)
+    if not home and task['kind']=='event_store' and not corner_balances(words):
+        from starlight_store_route_v1 import _zero_balance
+        row,words=_zero_balance(app,task,row,words)
+    if not home and page_ready(task,words):return row
+    if not home and task['kind']=='event_store':
         labels=[t for t,_,_ in words]
         if any(any(w in t for w in ('确认购买','确认兑换','购买数量','货币不足')) for t in labels):return None
         if label_hits(words,label) and (any('关闭时间' in t for t in labels) or _stock(labels)):
@@ -92,23 +139,23 @@ def navigate(app,out,event,task):
                 row,words=observe(app,out,'balance_recheck_'+str(i))
                 if page_ready(task,words):return row
             return None
-    route=(label,) if label_hits(words,label) else (event,label)
-    for dest in route:
-        hits=label_hits(words,dest)
-        if len(hits)!=1:
-            if dest==event and label_hits(words,label):continue
-            if len(hits)>1:return None
-            if dest==event and any(label_hits(words,t) for t in ('喀兰贸易技术研发部','神谕谜题','圣巡之旅','变革之路')):
-                return None  # known event hub, not a failed return-home operation
-            if dest!=event or app.goto_main_menu() is not True:return None
-            row,words=observe(app,out,'at_home')
-            hits=label_hits(words,dest)
-            if len(hits)!=1:return None
-        app.tap(*hits[0])
-        for attempt in range(3):
-            app.wait(1);row,words=observe(app,out,'nav_'+str(len(dest))+'_'+str(attempt))
-            if page_ready(task,words):return row
-            if dest==event and label_hits(words,label):break
+    # Only the actual lobby can bypass terminal navigation.
+    if home or _terminal(words) or not label_hits(words,label):
+        if not home and any(label_hits(words,t) for t in
+                ('喀兰贸易技术研发部','神谕谜题','圣巡之旅','变革之路')):return None
+        found=open_lobby(app,out,words,event,task,label)
+        if not found:return None
+        row,words=found
+        if page_ready(task,words):return row
+    hits=label_hits(words,label)
+    if len(hits)!=1 or not _clear_navigation(words):return None
+    app.tap(*hits[0])
+    for attempt in range(3):
+        app.wait(1);row,words=observe(app,out,'nav_'+str(len(label))+'_'+str(attempt))
+        if task['kind']=='event_store' and not corner_balances(words):
+            from starlight_store_route_v1 import _zero_balance
+            row,words=_zero_balance(app,task,row,words)
+        if page_ready(task,words):return row
     return None
 
 

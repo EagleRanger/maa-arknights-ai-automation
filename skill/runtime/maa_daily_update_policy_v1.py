@@ -35,16 +35,32 @@ def download_prompt(ua,app,rows):
            and not r['owner'] and r['title'].startswith('MAA') and r['class_name'].startswith('HwndWrapper[')}
     matches=[r for r in rows if r['visible'] and r['enabled'] and r['title']=='新版本下载完成'
              and (r['pid'],r['owner']) in mains and r['class_name'].startswith('HwndWrapper[')]
-    if len(mains)!=1 or len(matches)!=1:return None
+    if (len(mains)!=1 or len(matches)!=1 or
+        sum(r['visible'] and r['title']=='新版本下载完成' for r in rows)!=1):return None
     match=matches[0]
     dlg=ua.ControlFromHandle(match['hwnd'])
     if not dlg or dlg.ProcessId!=match['pid'] or dlg.Name!=match['title']:return None
     nodes=app._uia_descendants(dlg,max_depth=8)
     body=''.join(''.join(str(n.Name).split()) for n in nodes if n.ControlTypeName=='TextControl')
-    if '是否立即更新MAA？（重启进程）' not in body:return None
     buttons=[n for n in nodes if n.ControlTypeName=='ButtonControl' and n.IsEnabled and not n.IsOffscreen]
-    if sorted(str(n.Name).strip() for n in buttons)!=['确认','稍后']:return None
-    return {str(n.Name).strip():n for n in buttons}
+    # Some WPF builds expose a title and a Pane for the body, plus the
+    # window's own blank close button. Never grant an update on that shape.
+    labels={}
+    for node in buttons:
+        name=str(node.Name or '').strip()
+        ident=str(getattr(node,'AutomationId','') or '')
+        if not name and ident=='PART_ButtonClose':continue
+        if name not in ('确认','稍后') or name in labels:return None
+        if getattr(node,'ProcessId',match['pid'])!=match['pid']:return None
+        if ident in ('Cancel','Confirm') and ident!=('Cancel' if name=='稍后' else 'Confirm'):return None
+        labels[name]=node
+    if set(labels)!={'确认','稍后'}:return None
+    if len(buttons)==2 and '是否立即更新MAA？（重启进程）' in body:return labels
+    if (body in ('新版本下载完成','新版本下载完成是否立即更新MAA？（重启进程）','是否立即更新MAA？（重启进程）')
+        and getattr(labels['确认'],'AutomationId',None)=='Confirm'
+        and getattr(labels['稍后'],'AutomationId',None)=='Cancel'):
+        return {'稍后':labels['稍后']}
+    return None
 
 
 def update_dialog(ua, app, accept):
@@ -53,8 +69,16 @@ def update_dialog(ua, app, accept):
     if any(r['visible'] and r['title']=='新版本下载完成' for r in rows):
         buttons=download_prompt(ua,app,rows)
         if not buttons or app._maa_task_queue_running() is not False:return False
-        buttons['确认' if accept else '稍后'].GetInvokePattern().Invoke()
-        return True
+        dialog=next(r for r in rows if r['visible'] and r['enabled'] and r['title']=='新版本下载完成')
+        key=(dialog['pid'],dialog['owner'],dialog['hwnd'])
+        if getattr(app,'_deferred_update_dialog',None)==key:return False
+        if accept and '确认' in buttons:
+            buttons['确认'].GetInvokePattern().Invoke()
+            return True
+        # Claim before Invoke: an acknowledgement failure is not a reason to click again.
+        app._deferred_update_dialog=key
+        buttons['稍后'].GetInvokePattern().Invoke()
+        return key[:2]
     for row in rows:
         if not row['visible'] or not row['enabled'] or '更新' not in row['title']:
             continue
@@ -126,7 +150,17 @@ def boundary(app):
         import uiautomation as ua
         # Only an actual startup prompt is accepted; no unrelated confirmation.
         for attempt in range(3):
-            if update_dialog(ua, app, True):
+            result=update_dialog(ua, app, True)
+            if isinstance(result,tuple):
+                state['deferred']=True
+                from maa_window_handle_v3 import inventory,choose
+                for _ in range(5):
+                    original_wait(1)
+                    live=choose(inventory(app.MAA_PATH)) or {}
+                    if (live.get('pid'),live.get('hwnd'))==result:break
+                else:return False
+                break
+            if result:
                 state['accepted_at_initial_startup'] = True
                 original_wait(3)
                 break

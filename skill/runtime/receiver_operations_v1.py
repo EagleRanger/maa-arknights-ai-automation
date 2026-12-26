@@ -46,6 +46,11 @@ def chain(session, inputs, context, previous, task):
 
 def extra(session, inputs, context, previous, task):
     app, out = session.app, session.output / (str(session.sequence) + '-' + task)
+    if task=='goal.mechanist':
+        from mechanist_training_v1 import standalone
+        row=standalone(app,out,attempt=inputs.get('attempt') is True)
+        ok=row['status'] in ('experience_verified','no_visible_claim') and row.get('returned_home')
+        return Result('succeeded' if ok else 'partial',row['status'],tuple(row['frames']),row)
     if task == 'activity.finite_store':
         from receiver_store_followup_v1 import run
         return run(session,inputs,context,previous)
@@ -114,7 +119,10 @@ def extra(session, inputs, context, previous, task):
                     else:
                         raw = app.clear_event_stage(event, stage, mode=mode,
                             max_attempts=getattr(app, '_PUBLIC_TASK_MAX_ATTEMPTS', 5))
-                        ok = (app.verify_event_challenge_cleared(event, name) is True if mode == 'challenge'
+                        if raw in ('navigation_unverified','timeout','completed_sync_blocked','completed_dialogue_unverified'):
+                            return Result('unknown','战果待核，不重复操作或继续下一关',
+                                data=dict(stages=results,stage=name,mode=mode,worker_return=raw))
+                        ok = raw is True and (app.verify_event_challenge_cleared(event, name) is True if mode == 'challenge'
                               else app.verify_event_stage_cleared(event, name) == (True, True))
                         row = dict(worker_return=raw)
                     results.append(dict(stage=name, mode=mode, verified=ok, result=row))

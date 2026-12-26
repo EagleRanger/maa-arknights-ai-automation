@@ -80,7 +80,7 @@ def run_batch(app,event,worker,stage,times):
         return worker(stage_code=stage,times=times)
 
 
-def drain(app,event,worker):
+def drain(app,event,worker,*,audit=None):
     choice=target(app._RUN_SUMMARY)
     if not choice or not event.get('farm_stage') or choice.get('stage')!=event['farm_stage']:
         return False
@@ -113,6 +113,8 @@ def drain(app,event,worker):
         # MAA's AUTO series selects the in-game batch size. Queue the whole
         # affordable budget (bounded by the existing 99-run native limit).
         requested=min(99,balance//cost)
+        needed=audit.report.get('count_remaining',0) if audit else 0
+        if needed:requested=min(requested,needed)
         entry=dict(before=balance,requested=requested)
         record['batches'].append(entry)
         previous=app._RUN_SUMMARY['event'].get('farm')
@@ -131,6 +133,9 @@ def drain(app,event,worker):
             return stop('本批结算或队列未核实')
         entry.update(actual_runs=runs,sanity_consumed=proof.get('sanity_consumed'),
                      series_batches=list(proof.get('series_batches') or []))
+        if needed and not audit.check_count(runs):
+            record['status']='rerun_count_unverified'
+            return False
         after=read_balance(app,'activity_funded_after_'+str(len(record['batches'])))
         entry['after']=after
         if after is None:return stop('结算后理智未知')
@@ -173,12 +178,23 @@ def boundary(app):
             miss.clear()
             stage=kw.get('stage_code',a[0] if a else None)
             times=kw.get('times',a[1] if len(a)>1 else None)
-            if times==99 and stage==event.get('farm_stage') and target(app._RUN_SUMMARY):
-                return drain(app,event,worker)
+            if times==99 and stage==event.get('farm_stage'):
+                if audit:
+                    from activity_phase_v1 import due
+                    if due(event) or (event.get('phase_plan') or {}).get('unresolved_notice'):
+                        return audit.hold('活动阶段已变化，先核新增关卡')
+                if audit and audit.report['status'] not in ('verified','open_tasks_verified','count_via_farm'):
+                    return audit.hold('活动任务与章组尚未对账')
+                if target(app._RUN_SUMMARY):
+                    return drain(app,event,worker,audit=audit)
+                if audit and audit.report.get('count_remaining'):
+                    return audit.hold('累计任务缺少已核实的收益关与消耗')
             return worker(*a,**kw)
         with ExitStack() as flow:
             flow.enter_context(patch.object(app,'mode_event',dispatch))
             flow.enter_context(patch.object(app,'_prepare_event_farm_stage',check))
+            from rerun_goals_v1 import daily as rerun_priority
+            audit=flow.enter_context(rerun_priority(app,event))
             # Check optional rewards BEFORE opening the chosen detail, not between
             # its acceptance and Fight. Return the actual result once to the old
             # scheduler; its post-fight retry remains available if the claim failed.
@@ -198,6 +214,7 @@ def boundary(app):
                 flow.enter_context(patch.object(app,'_open_event_stage_detail',opening))
                 flow.enter_context(patch.object(app,'claim_event_task_rewards',claiming))
             result=original(event)
+            if audit is not None:return audit.after(result)
         flow=app._RUN_SUMMARY.get('stamina_flow_control') or {}
         if (result!=(False,True) or event.get('kind')!='rerun' or not miss
                 or (prior_block or {}).get('status')=='blocked'
@@ -238,6 +255,22 @@ def boundary(app):
             return Result('partial','本轮刷取结算仍待核实，不从余额倒推完成',result.evidence,result.data)
         return result
     with ExitStack() as shared:
+        from fight_outcome_v1 import boundary as check_outcome
+        shared.enter_context(check_outcome(app))
+        claim=getattr(app,'claim_event_task_rewards',None)
+        if callable(claim):
+            def claim_once(ev):
+                summary=app._RUN_SUMMARY.get('event') or {}
+                row=summary.get('activity_goals') or {}
+                if (row.get('status')=='verified' and (row.get('saved_complete') or row.get('cache_hit'))
+                        and row.get('event')==ev.get('name') and row.get('start')==ev.get('start')):
+                    from rerun_goals_v1 import required
+                    from activity_phase_v1 import revision,due
+                    if (not due(ev) and not (ev.get('phase_plan') or {}).get('unresolved_notice')
+                            and row.get('revision')==revision(ev,required(ev))):
+                        return True
+                return claim(ev)
+            shared.enter_context(patch.object(app,'claim_event_task_rewards',claim_once))
         shared.enter_context(sanity_format(app))
         shared.enter_context(patch.object(app,'_run_full_event_steps',full))
         shared.enter_context(patch.object(farming,'farm',selected))

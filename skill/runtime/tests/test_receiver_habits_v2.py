@@ -48,6 +48,17 @@ def test_no_inferred_permission(machine,choice):
     assert not prefs.location(root,d)[0].exists()
 
 
+def test_activity_exchange_summary_distinguishes_new_auto_from_preserved_legacy_modes(machine):
+    root,data=machine
+    assert prefs.summary(root,dict(data,enable_event_toolbox_in_daily=True,
+                                   allow_finite_event_currency=True,
+                                   auto_event_currency=True))['activity_exchange']=='auto'
+    assert prefs.summary(root,dict(data,enable_event_toolbox_in_daily=True,
+                                   allow_finite_event_currency=True))['activity_exchange']=='finite'
+    assert prefs.summary(root,dict(data,enable_event_toolbox_in_daily=True,
+                                   allow_finite_event_currency=False))['activity_exchange']=='free'
+
+
 def test_recent_context_is_never_a_new_order(machine):
     root,d=machine
     target=dict(setup.read(root/'config/game_runtime_target_v1.json'),package_verified=True)

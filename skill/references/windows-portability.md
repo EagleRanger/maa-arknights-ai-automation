@@ -12,7 +12,7 @@
 | 日志窗、结果窗没出现 | 两窗使用 Windows 面板，不依赖 Tk。查看 `outputs/auto_run.log` 的“窗口已显示”或实际错误；正在接回的中间步骤不弹最终结果。任务要在当前用户桌面运行，进程存在不等于窗口可见。 |
 | OCR 启动失败 | 主 Python 与[OCR 环境](local-ocr-setup.md)分开；Windows venv 的 OCR 启动器会解析到其真实解释器，仍核模型和 PID。 |
 | 源码哈希异常 | 从原发行 ZIP 直接解压，比对报错文件；Git 检出时保留发行行尾。不要用改清单的方式放行不明源码。 |
-| `waiting_for_ai` | 原控制器仍在：读本 run 的 checkpoint，按实图处理。确认已回首页后运行 `python tools/ark_navigation_reply_v1.py --output outputs/daily_cooperation/<run_id> --run-id <run_id> --event-id <event_id> --screenshot <新原图> --note 已返回首页`；以同一 checkpoint 的 resumed 为准。不能确认就保留现场，不手写完成记录。 |
+| `waiting_for_ai` | 原控制器仍在：读本 run 的 checkpoint，按实图处理。若 phase=special_reward_limit，核实上限提示并取消，停在原特勤任务页，执行 `python tools/ark_cooperation_control.py --output outputs/daily_cooperation/<run_id> --run-id <run_id> --event-id <event_id> --action recheck`，核实 resumed，不确认溢出、换人或再次点击领取。其他导航事件确认已回首页后运行 `python tools/ark_navigation_reply_v1.py --output outputs/daily_cooperation/<run_id> --run-id <run_id> --event-id <event_id> --screenshot <新原图> --note 已返回首页`；以同一 checkpoint 的 resumed 为准。不能确认就保留现场，不手写完成记录。 |
 | 截图正确但点击不生效 | 检查设备连接与触控返回，观察操作后的新画面。不要按桌面缩放猜游戏坐标。 |
 
 不同账号、模拟器实例和 MAA 配置分开保存；不为退出本次游戏关闭共享 ADB 服务或其他模拟器。

@@ -8,10 +8,19 @@ BASE = previous.boundary
 
 def readiness(app):
     import uiautomation as ua
-    from maa_window_handle_v2 import find
+    from maa_window_handle_v3 import find,temporary_layout
     root = find(ua, app.MAA_PATH)
     if root is None:
         return dict(ok=False, read_only=True, state='maa_window_missing', evidence=[])
+    anchor=(root.ProcessId,root.NativeWindowHandle)
+    with temporary_layout(app,anchor,needed=True):
+        root=find(ua,app.MAA_PATH)
+        if root is None or (root.ProcessId,root.NativeWindowHandle)!=anchor:
+            return dict(ok=False,read_only=True,state="maa_window_changed",evidence=[])
+        return _read_link(app,root)
+
+
+def _read_link(app,root):
     nodes = app._uia_descendants(root)
     links = [n for n in nodes if getattr(n, 'ControlTypeName', '') == 'ButtonControl'
              and 'Link' in str(getattr(n, 'Name', '')) and 'Start' in str(getattr(n, 'Name', ''))
@@ -36,9 +45,10 @@ def boundary(app, **kwargs):
                 if not app._maa_process_exists():
                     app._launch_maa_for_background_control()
                     app.wait(3)
-                settle()
+            ready = not callable(settle) or settle() is not False
             while True:
-                result = submit(enabled_tasks=enabled_tasks)
+                result = submit(enabled_tasks=enabled_tasks) if ready else False
+                ready = True  # the next attempt is gated by the original window recheck below
                 if result is True:
                     held[0] = False
                     return True

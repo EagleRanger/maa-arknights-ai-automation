@@ -1,11 +1,26 @@
 # 从原安装升级到 2.0
 
+## 机械师特勤经验
+
+看 `personal.mechanist`。原版未选择（ask_on_upgrade）时只问一次：“想让日常直接领取当前特勤干员的免费经验吗？遇到上限交执行 AI，不会切人、确认溢出或增加战斗。”已有个人方案可保留其爬塔策略，内置只接日常领取；若已有领奖脚本，沿用一方。预览 `python ark.py preferences --mechanist builtin`（另可选 existing / off），确认后加 `--apply`，用 preferences 核对 effective.mechanist。旧配置没答复不启用；自选日常不追加，配对版沿原工程。
+
+## 信赖轮换
+
+看 `upgrade` 的 `personal.trust_rotation`。仅 `ask_on_upgrade=true` 时，先说明默认规则和原设置，再问：“收完信赖后，标准日常可以只替换满 200% 的活动室使用者或基建副手，不动工作排班。你想用内置、结合自己的方案优化、沿用原方案，还是关掉？” 没有答复可完成已授权升级，但原流程不变，日常不追问。
+
+- **结合个人方案优化**：先问原方案做哪些位置、哪些原规则要保留。列出“原方案保留 / 内置补齐 / 暂时不做”。只把明确分给内置的部分写入偏好；其他位置不触碰。若原脚本不能分开、想改换人条件或自定义候选优先级，先保留原方案，把不能配置的部分单列待适配，不能假设已经合并。
+- **示例**：玩家自己管活动室和总副手，想补楼层副手。在更新后的原安装 runtime 用 `python ark.py preferences --trust-rotation merge --builtin-slots B1 B2 B3 B4` 预览。位置为 `rooms`（活动室整组）、`chief`（总副手）、`B1` 到 `B4`。首次配置等价字段为 `"trust_rotation":{"mode":"merge","builtin":["B1","B2","B3","B4"]}`。
+- 其他选择用 `python ark.py preferences --trust-rotation existing` 预览，取值 `existing` 沿用个人方案、`off` 关闭内置、`builtin` 全部内置。确认预览分工后才追加 `--apply`；`python ark.py preferences` 回读 `effective.trust_rotation`。按账号与实例保存，换版不重问；自选链不附带换人，配对版归原项目。
+- `possible_overlap` 仅是文件名或设置项线索。不得加载未知脚本或擅停外部定时；有交叠要先确认谁接管。其他模块也先说明默认、个人差异和可复用入口；不要把两条完整流程拼在一起。
+
+## 原地升级步骤
+
 **可直接交给 AI：** 把我的方舟 Skill 原地更新到这个版本。先告诉我会保留的设置和未完成事项；有冲突不要覆盖。更新完检查原目录，别启动游戏或重做今天。
 
 请用可信来源的完整 Skill ZIP，不用 GitHub 自动生成的 Source code 压缩包。另解压新包，保留原目录。下列命令从**新包的 runtime** 运行，原安装目录指含 `SKILL.md` 的文件夹。
 
 1. `python ark.py upgrade --installed "原安装目录"`：先查原版本、个人习惯和运行状态。原会话未结束时先等，不关游戏或强行升级。
-2. `python ark.py upgrade --installed "原安装目录" --new-zip "新版.zip"`：只预览，不写入。已收录 v1.2.6～1.2.8、v2.0.0、v2.0.1 和 v2.0.2 首包。首包更新到同版本 r2 不会收到升版提醒，按这里手动预览；匹配原始清单就无需旧 ZIP。
+2. `python ark.py upgrade --installed "原安装目录" --new-zip "新版.zip"`：只预览，不写入。已收录 v1.2.6～1.2.8、v2.0.0、v2.0.1 和 v2.0.2（首包及 r2）。确认预览中的配置、个人方案和进度后再升级。
 3. 返回 `review_before_apply` 且玩家已明确要求更新，才给同一条命令加 `--apply`。保留返回的备份路径。更新器不下载、不改定时、不额外启用任务或消费；写入失败回退本次变动，遇到并发修改时保留现场。
 4. 回到**原安装的 runtime**，依次执行 `python ark.py current`、`python ark.py plan daily`、`python ark.py check --task daily --probe`。对照旧偏好、实例、服别及原计划再交付。仅当玩家要求运行时才执行未完项。绝不靠重打验证升级。
 

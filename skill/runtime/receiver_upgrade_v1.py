@@ -7,6 +7,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import tempfile
+import time
 import zipfile
 
 import receiver_setup_v1 as setup
@@ -120,11 +121,41 @@ def maintenance_lock():
 
 def replace(path,data):
     path.parent.mkdir(parents=True,exist_ok=True)
+    # A short-lived Windows reader can deny the rename even after our write
+    # handle closed. Never unlink the destination or retry over a local edit.
+    original=path.read_bytes() if path.exists() else None
     fd,tmp=tempfile.mkstemp(dir=path.parent)
     try:
         with os.fdopen(fd,'wb') as stream:stream.write(data)
-        os.replace(tmp,path)
+        for pause in (.05,.15,.35,None):
+            try:
+                os.replace(tmp,path)
+                return
+            except PermissionError as exc:
+                if pause is None or getattr(exc,'winerror',None) not in (5,32,33):raise
+                time.sleep(pause)
+                if (path.resolve()!=path.absolute() or Path(tmp).resolve()!=Path(tmp).absolute()
+                        or Path(tmp).read_bytes()!=data
+                        or (path.read_bytes() if path.exists() else None)!=original):
+                    raise ValueError('文件在等待替换时已变化，保留原件：'+str(path)) from exc
     finally:Path(tmp).unlink(missing_ok=True)
+
+
+def rotation_offer(rt,binding,extras):
+    """Discover likely overlap from names and option keys only; never import player scripts."""
+    from receiver_habits_v2 import rotation,TRUST_NOTICE
+    data=setup.read(setup.bound_profile(rt,binding))
+    state=rotation(rt,data)
+    if state['mode']!='pending':return state
+    pattern=re.compile(r'trust|信赖|副手|活动室|deput(?:y|ies)|activity[_-]?room|assistant[_-]?(?:swap|rotate)',re.I)
+    hints=[path for path in sorted(extras) if pattern.search(path)]
+    if any(pattern.search(key) for key in data):
+        hints.append('profile:possible_trust_option')
+    return dict(state,ask_on_upgrade=True,possible_overlap=hints[:12],notice=TRUST_NOTICE,
+                question='收完信赖后，标准日常会把活动室和副手中满200%的换成未满干员。你原来怎么安排？启用内置 / 结合个人方案优化 / 沿用原方案 / 关闭。未确认不启用。',
+                choices=['builtin','merge','existing','off'],
+                merge='保留玩家已在用的部分，只接明确分给内置的位置。不能拆分的同类流程不并用。',
+                next='在升级后的原目录用 preferences --trust-rotation 预览；merge 还需 --builtin-slots。核对分工，玩家确认后加 --apply，不导入私人脚本。')
 
 
 def personal_routes(rt,binding):
@@ -140,7 +171,10 @@ def personal_routes(rt,binding):
             if (name in managed or file.name=='SOURCE_MANIFEST.json' or file.is_symlink() or not file.is_file()
                     or file.suffix.lower() not in ('.md','.py','.json','.toml','.yaml','.yml','.ini')):continue
             extras.append(name)
+    from receiver_habits_v2 import mechanist
     return dict(paired=bool(binding.get('local_project')),keep_binding=setup.BINDING,
+                mechanist=mechanist(rt,setup.read(setup.bound_profile(rt,binding))),
+                trust_rotation=rotation_offer(rt,binding,extras),
                 review_only=sorted(extras)[:24],additional_files=max(0,len(extras)-24),
                 habits='ark.py preferences',stage_ideas='ark.py preferences --stage <关号> --layer <层>',
                 rule='保留原件；按需核对个人文件，只迁移玩家确认的字段。未知代码不加载，私人配对沿原入口验证。')
@@ -159,7 +193,9 @@ def existing_card(installed):
     active=check_run(rt)
     known=known_base(root,binding)
     from receiver_habits_v2 import summary
-    extras='有限活动币库存' if d.get('allow_finite_event_currency') else '仅免费活动工具' if d.get('enable_event_toolbox_in_daily') else '未启用'
+    extras=('自动兑换活动代币（新配置）' if d.get('auto_event_currency') is True else
+            '有限活动币库存（沿用旧选择）' if d.get('allow_finite_event_currency') else
+            '仅免费活动工具（沿用旧选择）' if d.get('enable_event_toolbox_in_daily') else '未启用（沿用旧选择）')
     return dict(status='wait_for_current_owner' if active else 'existing_install_handoff',game_actions=0,changed_files=0,
         version=setup.read(root/'release.json').get('version'),
         bound_source_manifest_sha256=binding.get('source_manifest_sha256'),

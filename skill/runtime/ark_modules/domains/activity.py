@@ -38,6 +38,9 @@ def stage(session, inputs, context, previous, operation):
     if raw in ('navigation_unverified','timeout','completed_sync_blocked','completed_dialogue_unverified'):
         return Result('unknown','战后页面待执行AI接回，未重复导航或开战',
                       data={'stage':name,'layer':layer,'worker_return':raw})
+    if raw is not True:
+        return Result('partial','本次作业未成功，不能用历史徽记替代结算',
+                      data={'stage':name,'layer':layer,'worker_return':raw})
     if layer == 'challenge':
         clear = session.app.verify_event_challenge_cleared(event, name) is True
     else:
@@ -47,9 +50,92 @@ def stage(session, inputs, context, previous, operation):
                       {'stage': name, 'layer': layer, 'worker_return': raw}, tag='stage')
 
 
+def completed_rewards(app,event):
+    """Reuse the daily account/season/phase evidence, never the old stage badge."""
+    if not event.get('phase_plan'):return
+    import activity_phase_v1 as phase
+    from rerun_goals_v1 import required,Review
+    try:
+        keys=required(event)
+        bound=phase.binding(app,event,keys)
+        receipt=phase.read_complete(bound,keys)
+        if not receipt or not bound or not receipt.get('run_id'):return
+        _,home,params=bound
+        if receipt.get('objectives') is not None and sorted(map(tuple,receipt['objectives']))!=sorted(keys):return
+    except (Review,KeyError,TypeError,ValueError,OSError):
+        return
+    # Both receivers consume verified reward checks as successful, not fresh claims.
+    return Result('succeeded','本期任务及蚀刻章已核齐，不重复进页',(str(home),),
+        dict(cache_hit=True,claimed_buttons=0,event=event['name'],
+             verified_from=receipt['run_id'],revision=params['revision'],tasks=receipt['tasks'],
+             medals=receipt['medals']))
+
+
+class NavigationUncertain(Exception):
+    """No reward interaction has taken place; keep the current owner."""
+
+
+def claim_from_map(app,event):
+    """Only handle the first Back between confirmed map and reward entry."""
+    import subprocess
+    from unittest.mock import patch
+    from event_map_reuse_v1 import standard_frame, _clear_navigation
+    from scan_retry_v1 import norm
+    goto=getattr(app,'goto_event_map',None)
+    back=getattr(app,'back',None)
+    if not callable(goto) or not callable(back):return app.claim_event_task_rewards(event)
+    from contextlib import ExitStack
+    tap=getattr(app,'tap',None)
+    armed=False
+    recovered=False
+    def interacted(*a,**kw):
+        nonlocal armed,recovered
+        armed=recovered=False
+        return tap(*a,**kw)
+    def entered(*a,**kw):
+        nonlocal armed
+        ok=goto(*a,**kw)
+        armed=ok is True
+        return ok
+    def leave(*args,**kw):
+        nonlocal armed,recovered
+        if recovered:raise NavigationUncertain("已补过返回，页面仍未到达")
+        eligible=armed
+        armed=False
+        try:return back(*args,**kw)
+        except subprocess.TimeoutExpired as exc:
+            if not eligible or not isinstance(exc.cmd,(list,tuple)) or list(exc.cmd[-3:])!=['input','keyevent','4']:
+                raise
+            recovered=True
+            last=None
+            for n in range(2):
+                if app._maa_task_queue_running() is not False:raise NavigationUncertain('队列非空')
+                app.wait(1)
+                path=app.shot('reward_back_readback')
+                rows=app.ocr(path)
+                if not standard_frame(path) or not _clear_navigation(rows):raise NavigationUncertain('页面遮挡或尺寸改变')
+                names={norm(t) for t,_,_ in rows}
+                if any(norm(t) in names for t in event.get('task_keywords',[])):return
+                codes={norm(r['display']) for r in event.get('stages',[]) if r.get('display')}
+                seen=codes & names
+                if len(seen)<2:raise NavigationUncertain('无法核实当前活动地图')
+                if n and seen!=last:raise NavigationUncertain('地图仍在过渡')
+                last=seen
+            if app._maa_task_queue_running() is not False:raise NavigationUncertain('队列变化')
+            try:return back()
+            except subprocess.TimeoutExpired as second:raise NavigationUncertain('返回未确认，禁止继续连按') from second
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(app,'goto_event_map',entered))
+        stack.enter_context(patch.object(app,'back',leave))
+        if callable(tap):stack.enter_context(patch.object(app,'tap',interacted))
+        return app.claim_event_task_rewards(event)
+
+ 
 def rewards(session, inputs, context, previous, operation):
     event = session.event(inputs)
     if not event: return blocked('活动奖励目录未确认')
+    cached=completed_rewards(session.app,event)
+    if cached:return cached
     if event and event.get('_source')=='act46sre + current MAA SSReopen-OS + local tiles':
         app=session.app
         ok=app.claim_event_task_rewards(event)
@@ -91,7 +177,10 @@ def rewards(session, inputs, context, previous, operation):
             clean=known and not any('待领取' in t or t in {'领取','领取奖励','一键领取','全部领取','领取全部'} for t in labels)
             frames.append((str(path),clean))
         return items
-    with patch.object(app,'ocr',observed):raw=app.claim_event_task_rewards(event)
+    try:
+        with patch.object(app,'ocr',observed):raw=claim_from_map(app,event)
+    except NavigationUncertain as exc:
+        return Result('partial',str(exc),data=dict(before_action=True,next='recover_current_page'))
     row = deepcopy((session.app._RUN_SUMMARY.get('event') or {}).get('task_rewards') or {})
     if raw is True and row.get('status')=='completed' and len({p for p,_ in frames})==2 and all(ok for _,ok in frames):
         return Result('succeeded','本次任务视区已核，不推断其他页面',tuple(p for p,_ in frames),dict(row,scope='visible_tasks'))

@@ -17,6 +17,7 @@ def wait_for_ai(app,run_id,reason,verify,*,sleep=time.sleep,emit=print):
         Path(app.BASE)/'outputs/run_manifests'/(run_id+'.json'))))
     observation=verify()
     phase={'maa_offline_stop_preserve_scene':'maa_disconnect','training_return_home_unverified_preserve_scene':'operator_training_return',
+           'special_reward_limit':'special_reward_limit',
            'navigation_ocr_unverified_preserve_scene':'navigation',
            'activity_return_unverified_preserve_scene':'activity_return'}.get(reason.partition('::')[0],'startup')
     path=Path(publish_page_attention(app.OUTPUT_DIR,run_id,phase,reason,[observation]))
@@ -37,6 +38,8 @@ def wait_for_ai(app,run_id,reason,verify,*,sleep=time.sleep,emit=print):
     if callable(getattr(app, 'log', None)):
         dest='进入指定商店' if reason.partition('::')[0]=='store_navigation_after_zoom' else '恢复首页'
         if phase=='maa_disconnect':dest='先核原队列停止，后台接回同账号首页；不补点战斗或打断项，检查后'
+        if phase=='special_reward_limit':
+            dest='不要确认经验溢出；取消后回原特勤任务页，保留待领，核对原干员上限'
         app.log(f"当前 AI 请核实页面：{reason}。查本次 checkpoint，{dest}后 recheck，不要另开日常。", "WARN")
     emit('ARK_NEEDS_ATTENTION '+json.dumps(dict(run_id=run_id,event_id=event['event_id'],
         event_path=str(path),checkpoint=str(output/'checkpoint.json'),controller_pid=os.getpid(),

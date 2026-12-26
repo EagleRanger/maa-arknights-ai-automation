@@ -143,7 +143,11 @@ def initialise(path=None, root=ROOT):
                 raise ValueError('本机生成配置已被用户修改，保留并交 AI 合并：' + name)
         if old.get('source_manifest_sha256') != checked['manifest_sha256']:
             raise ValueError('已安装代码版本改变；请通过对话合并升级，不自动覆盖旧绑定')
-        return dict(status='already_initialised', game_actions=0, binding=str(sink))
+        from receiver_habits_v2 import rotation
+        return dict(status='already_initialised', game_actions=0, binding=str(sink),trust_rotation=rotation(root,data))
+    from receiver_habits_v2 import trust_choice,trust_notice,rotation
+    default=data.get('trust_rotation','off' if 'daily_modules' in data else 'builtin')
+    trust_choice(default)
     from maa_connection_v1 import binding_choice
     maa_choice=binding_choice(root,data)
     files = {
@@ -192,10 +196,14 @@ def initialise(path=None, root=ROOT):
     with sink.open('x', encoding='utf-8') as stream:
         json.dump(dict(schema_version=1, maa_connection=maa_choice, profile=source.relative_to(root.resolve()).as_posix() if source.is_relative_to(root.resolve()) else str(source), profile_sha256=sha(source),
             source_manifest_sha256=checked['manifest_sha256'], managed_files=written,
+            trust_rotation_default=default,
+            mechanist_default='off' if 'daily_modules' in data else 'builtin',
             account_key=data['account_key'], bound_target={k:str(target[k]) for k in ('created_timestamp','android_version','package')},
             live_verified=False), stream, ensure_ascii=False, indent=2)
     pending.unlink()
-    return dict(status='initialised', game_actions=0, binding=str(sink), live_verified=False)
+    policy=rotation(root,data)
+    return dict(status='initialised', game_actions=0, binding=str(sink), live_verified=False,
+                trust_rotation=policy,notice=trust_notice(policy))
 
 
 def configured(path=None, root=ROOT):
@@ -319,6 +327,45 @@ def verified_event_scope(app, *, single=False):
 
 
 @contextmanager
+def trust_scope(app, data, folder, root):
+    """Standard daily only. The existing notification tail already owns the device."""
+    from unittest.mock import patch
+    import daily_base_notifications_v2 as notifications
+    from receiver_habits_v2 import rotation
+    state=rotation(root,data) if folder else {}
+    if (not folder or state.get('mode') not in ('builtin','merge') or state.get('enabled') is not True
+            or 'daily_modules' in data):
+        yield
+        return
+    original=notifications.OLD_COLLECT
+    def collect(runtime,claim_tasks=False):
+        row=original(runtime,claim_tasks)
+        if (runtime is not app or not row.get('complete') or not row.get('home_verified')
+                or not row.get('one_click_collectables_cleared') or 'base_trust_rotation' in app._RUN_SUMMARY):
+            return row
+        try:
+            from account_progress_v1 import uid_from_items
+            from navigation_text_v1 import crop_read
+            from base_trust_rotation_v1 import after_collect
+            # The badge proof was captured before entering this base. The
+            # shared driver independently reads the returning home before input.
+            images=(row.get('base_badge') or {}).get('evidence') or []
+            uid=None
+            if images:
+                uid=uid_from_items(app.ocr(images[-1])) or uid_from_items(
+                    crop_read(app,images[-1],(12,610,320,675),scale=3))
+            if not uid or str(data.get('game_uid') or uid)!=str(uid):
+                raise ValueError('未核实同账号的基建前帧')
+            scope={'slots':state['builtin']} if state['mode']=='merge' else {}
+            after_collect(app,row,folder,expected=dict(client=data['game_package'],uid=uid),**scope)
+        except (ValueError,RuntimeError,OSError,ImportError) as exc:
+            app._RUN_SUMMARY.setdefault('base_trust_rotation',{}).update(status='needs_review',reason=str(exc))
+        return row
+    with patch.object(notifications,'OLD_COLLECT',collect):
+        yield
+
+
+@contextmanager
 def assembled(data, checked, main=None, root=ROOT, operations=()):
     """Reuse the shipped V167 graph and original public selected_scope seam.
 
@@ -423,12 +470,18 @@ def assembled(data, checked, main=None, root=ROOT, operations=()):
                         arm(Path(root).resolve(),run_id)
                     from contextlib import nullcontext
                     opted=data.get('enable_event_toolbox_in_daily') is True and data.get('game_package') in ('com.hypergryph.arknights','com.hypergryph.arknights.bilibili')
-                    with (event_toolbox(app,run_id) if opted else nullcontext()), patch.object(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',data.get('allow_finite_event_currency') is True,create=True), execution_vector(app,run_daily,run_id),patch.object(run_daily, 'ENGINE_SHA256', sha(Path(root) / run_daily.ENGINE_FILE)):
+                    with (event_toolbox(app,run_id) if opted else nullcontext()), patch.object(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',data.get('allow_finite_event_currency') is True,create=True), patch.object(app,'_AUTO_EVENT_CURRENCY',data.get('auto_event_currency'),create=True), execution_vector(app,run_daily,run_id),patch.object(run_daily, 'ENGINE_SHA256', sha(Path(root) / run_daily.ENGINE_FILE)):
                         settle=run_daily.settle_manifest
                         def attributed(row,*args,**kwargs):
                             if run_id and row.get('run_id')==run_id:row.setdefault('account_key',data['account_key'])
                             return settle(row,*args,**kwargs)
-                        with patch.object(run_daily,'settle_manifest',attributed):
+                        from receiver_habits_v2 import mechanist
+                        policy=None
+                        if run_id and mechanist(Path(root),data)['enabled']:
+                            policy=dict(folder=Path(root)/'outputs/daily_cooperation'/run_id,uid=data.get('game_uid'))
+                        with patch.object(app,'_mechanist_daily',policy,create=True), \
+                             patch.object(run_daily,'settle_manifest',attributed), trust_scope(
+                                app,data,Path(root)/'outputs/daily_cooperation'/run_id if run_id else None,Path(root)):
                             return original_main(*a, **k)
             stack.enter_context(patch.object(run_daily, 'main', final_consumer))
             stack.enter_context(patch.object(app, 'ENABLE_SSS_IN_FULL', data.get('enable_sss_in_daily') is True))

@@ -17,6 +17,9 @@ class Goal:
 
 
 GOALS = (
+    Goal('mechanist','机械师：领特勤经验，已达标时先免费精二再领',{'attempt':False},
+         '默认不战斗；仅明确允许时 attempt=true，缺通关才开至多一局黑流常规行动，保留旧档。不会切人、接受溢出或消耗普通培养材料。',
+         ('机械师','机械师精二','特勤任务','特勤经验','机械师突破'),manual='roguelike-rewards.md',phase='testing'),
     Goal('daily', '完成默认日常或按所选模块、参数和顺序执行自定义日常', {},
          '空参数沿原默认日常；自定义用modules数组，例如["base","recruit","mall","award"]，不夹带未选业务',
          ('日常','跑日常','帮我跑日常','做日常'),manual='entrypoints-v125.md'),
@@ -28,8 +31,8 @@ GOALS = (
     Goal('activity-rewards', '领取当前活动签到、许愿墙和任务奖励',
          {'event': ''}, '只处理当前有效活动；没有活动不阻塞，不开始战斗，不兑换商店',
          ('领活动奖励','活动领奖','活动签到'),manual='continuity-and-signin.md'),
-    Goal('activity-store', '用当期活动币兑换有限库存；区别于免费领奖', {},
-         '标准日常中选择“用本期活动币兑换有限商品”后由 MAA 自动购买。已提交的先核账，不重买。没有独立搬店命令，不为进店重跑日常。',
+    Goal('activity-store', '活动商店：有限库存优先，再用当期活动币补缺少的无限材料', {},
+         '新玩家标准日常默认自动兑换，已有设置照旧。关卡开放末日或只剩商店开放时，用买完材料后的余币换龙门币。已提交的先核账，不重买。没有独立搬店命令，不为进店重跑日常。',
          ('搬活动商店','活动商店','活动商店搬运','星光集市','兑换活动商店'),
          'MAA 桌面版「活动商店」：识别本期店铺后由 MAA 选购有限商品，买后核余额和数量',
          manual='continuity-and-signin.md',
@@ -161,6 +164,8 @@ def compile_goal(goal, inputs):
     if BY_GOAL[goal].guide or BY_GOAL[goal].phase=='planned':
         raise ValueError('此目标只有入口说明；用 ark.py describe 查询，不会改跑其他目标')
     value = dict(inputs)
+    if goal=='mechanist':
+        return 'goal.mechanist', value
     if goal == 'daily':
         if not value:
             return 'daily.full', {}

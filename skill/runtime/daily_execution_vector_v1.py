@@ -80,6 +80,32 @@ def seal_queue(v,selected,states,queue_ok,freeze=None):
                                 'same_day_verified_queue' if freeze else 'selected_tail_queue')
 
 
+def award_status(tabs):
+    """Keep the last real special decision, even if a later Award only polled home."""
+    last=tabs[-1]
+    special=next((r.get('special_reward') or r.get('mechanist') for r in reversed(tabs)
+                  if r.get('special_reward') or r.get('mechanist')), {})
+    state=special.get('status')
+    claimed=[item['tab'] for r in tabs for item in r.get('claims',[])]
+    status=last.get('status')
+    if any(r.get('pending_claim') for r in tabs):
+        return 'unverified','领取结果待核，未重复提交',claimed
+    if state in ('profile_unverified','other_or_unreadable_operator','claim_control_unverified'):
+        return 'unverified','特勤奖励待核，未确认领取',claimed
+    if status not in ('verified_claim','no_visible_marks','deferred'):
+        return 'unverified',last.get('reason') or '任务补领结果待核',claimed
+    if state in ('limit_deferred','overflow_preserved','max_level','elite1_required','requires_clear'):
+        return 'pending','特勤经验待领：等级或阶段条件未满足',claimed
+    if state and state not in ('experience_verified','no_visible_claim'):
+        return 'unverified','特勤奖励待核，未确认领取',claimed
+    if status=='deferred':
+        if last.get('special_disabled'):return 'verified_skip','本轮未启用特勤领取',claimed
+        return 'unverified','特勤奖励待核，未确认领取',claimed
+    if claimed:return 'completed',None,claimed
+    if status=='verified_claim':return 'unverified','缺少实际领取凭据',claimed
+    return 'verified_skip','未见可领标记',claimed
+
+
 def seal_extras(v,summary):
     tail=summary.get('event_toolbox_tail') or {}
     if tail.get('evidence'):
@@ -108,12 +134,12 @@ def seal_extras(v,summary):
     tabs=summary.get('extra_task_awards') or []
     if tabs and 'Award' in v['selected_chains']:
         last=tabs[-1]
-        status=last.get('status')
+        status,detail,claimed=award_status(tabs)
+        if last.get('mechanist'):
+            v['optional']['mechanist']=dict(last['mechanist'])
         if last.get('deferred_tabs'):
-            v['optional']['deferred_task_tabs']=dict(status='planned',tabs=last['deferred_tabs'])
-        v['steps']['任务页额外奖励']=row('verified_skip' if status=='deferred' else
-            'completed' if status in ('verified_claim','no_visible_marks') else 'unverified','extra_task_awards',
-            detail=last.get('reason'),claimed=[item['tab'] for t in tabs for item in t.get('claims',[])])
+            v['optional']['deferred_task_tabs']=dict(status=status,tabs=last['deferred_tabs'],detail=detail)
+        v['steps']['任务页额外奖励']=row(status,'extra_task_awards',detail=detail,claimed=claimed)
     collection=summary.get('base_notification_cleanup')
     if isinstance(collection,dict) and 'complete' in collection:
         v['steps']['base.collect']=row('completed' if collection['complete'] is True else 'incomplete','base_notification_cleanup')
@@ -144,11 +170,18 @@ def project(report,v,run_id):
         allowed=OK
         if k.startswith('maa.'):
             allowed={'completed','verified_skip'} if k[4:] in v['selected_chains'] else {'not_selected'}
+        elif k=='任务页额外奖励' and status=='pending':
+            # A known, cancelled level-cap prompt is an optional pending item,
+            # not a claim or a reason to suppress the rest of the day's report.
+            allowed={'pending'}
         elif k!='security':
             allowed={'completed','verified_skip'}
         if status not in allowed:
             label=LABEL.get(k.removeprefix('maa.'),k)
-            issues.append(label+'未完成或缺少执行回执')
+            if k=='任务页额外奖励' and steps[k].get('detail'):
+                issues.append('任务页额外奖励：'+str(steps[k]['detail']))
+            else:
+                issues.append(label+'未完成或缺少执行回执')
     if (s.get('daily_scope_result') or {}).get('complete') is not True:issues.append('每日执行链未确认完成')
     if ledger.get('issues'):issues.append('本轮战斗账本仍有矛盾')
     flow=s.get('flow_control') or {}
@@ -288,6 +321,17 @@ def presentation():
                 states[k]=dict(completed=ok,ok=ok,errored=status=='incomplete')
             with patch.object(fmt,'CHAINS',{k:label for k,label in fmt.CHAINS.items() if k in names}):
                 value=fn(dict(report,chain_status=states),*args,**kw)
+            extra=v['steps'].get('任务页额外奖励') or {}
+            if extra.get('status') in ('pending','unverified') and fn in (old_markdown,old_popup):
+                detail=extra.get('detail') or '结果待核'
+                if fn is old_markdown:
+                    if detail not in value:value=value.rstrip()+'\n\n任务页额外奖励：'+detail+'\n'
+                else:
+                    title,body,status=value
+                    if status=='verified' and extra['status']=='pending':
+                        title=title.replace('今日已完成','常规日常已完成，特勤待领')
+                    if detail not in body:body+='\n任务页额外奖励：'+detail
+                    value=title,body,status
             notice=(summary.get('event_toolbox_tail') or {}).get('execution_notice') or {}
             if notice.get('responsible')=='execution_ai' and notice.get('step') and fn in (old_markdown,old_popup):
                 action='等核对实际扣款，不会重复购买' if notice.get('action')=='readback_only' else '待当前 AI 核实商店'

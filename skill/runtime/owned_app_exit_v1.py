@@ -69,7 +69,12 @@ def stop_vm(app, *, read=inventory, clock=time.monotonic, sleep=time.sleep):
     if not active:
         return
     result = app._run_mumu('control', '-v', index, 'shutdown', timeout=20)
-    until = clock() + 35
+    # A guest stuck before Android starts can spend a minute in Stopping.
+    # Give only that cold-start failure a longer readback, never a second shutdown.
+    startup = getattr(app, '_RUN_SUMMARY', {}).get('environment_startup') or {}
+    slow_exit = (result.returncode == 0 and startup.get('status') == 'failed'
+                 and startup.get('reason') == 'mumu_android_not_started')
+    until = clock() + (75 if slow_exit else 35)
     while True:
         current, active = state()
         if current != index:
@@ -79,6 +84,30 @@ def stop_vm(app, *, read=inventory, clock=time.monotonic, sleep=time.sleep):
         if clock() >= until:
             raise RuntimeError(f'MuMu 实例 {index} 正常关机未完成 (rc={result.returncode})；未强杀')
         sleep(1)
+
+
+def _manager_sized(row):
+    if row['width'] >= 300 and row['height'] >= 220:
+        return True
+    # Minimized Qt windows report a tiny icon rectangle. Read the restored
+    # bounds without showing the window; never promote a small helper by size alone.
+    hwnd = row.get('hwnd')
+    if not hwnd:
+        return False
+    try:
+        import pywintypes
+        import win32gui
+        import win32process
+    except ImportError:
+        return False
+    try:
+        if not win32gui.IsIconic(hwnd):
+            return False
+        left, top, right, bottom = win32gui.GetWindowPlacement(hwnd)[-1]
+        return (right - left >= 300 and bottom - top >= 220
+                and win32process.GetWindowThreadProcessId(hwnd)[1] == row['pid'])
+    except (pywintypes.error, OSError, RuntimeError, ValueError, TypeError, IndexError):
+        return False  # destroyed or unreadable window: no new ownership
 
 
 def manager_identity(app):
@@ -92,9 +121,9 @@ def manager_identity(app):
     for row in windows(exe):
         title = row['title'].strip().casefold()
         if (row['visible'] and row['enabled'] and not row['owner']
-                and row['width'] >= 300 and row['height'] >= 220
                 and title.startswith('mumu') and not any(
-                    label in title for label in ('startup error','启动错误','启动失败'))):
+                    label in title for label in ('startup error','启动错误','启动失败'))
+                and _manager_sized(row)):
             ids.add(row['pid'])
     main = [proc for proc in owners if proc.pid in ids]
     return dict(exe=str(exe),pid=main[0].pid,born=main[0].create_time()) if len(main)==1 else None
@@ -123,8 +152,8 @@ def close_manager(app, *, clock=time.monotonic, sleep=time.sleep):
         saved = json.loads(record.read_text('utf-8-sig'))
         if saved.get('exe') != str(exe) or not manager_present(saved):
             return None
-        if any(row['visible'] and not row['owner'] and row['width'] >= 300
-               and row['height'] >= 220 for row in windows(exe)):
+        if any(row['visible'] and not row['owner'] and _manager_sized(row)
+               for row in windows(exe)):
             return None
         # Only helpers descended from our recorded main may coexist.
         for proc in processes(exe):
@@ -254,14 +283,22 @@ def boundary(app):
             except Exception as exc:
                 app.log(f'退出前角标检查失败：{exc}', 'WARN')
         close()
-        stop_vm(app)
         try:
+            stop_vm(app)
             manager = close_manager(app)
         finally:
             app.stop_log_viewer()
         app.log(f'MAA 已退出，绑定的 MuMu 实例已关机；MuMu 主程序：{manager}；共享服务保留')
 
+    def process_names():
+        # Process creation itself may block before tasklist's timeout can start.
+        # Use the existing in-process enumeration, not a fresh shell for every probe.
+        from daily_environment_gate_v22 import _fallback_process_probe
+        return '\n'.join(sorted(_fallback_process_probe().names))
+
     with ExitStack() as stack:
+        if hasattr(app, '_tasklist_snapshot'):
+            stack.enter_context(patch.object(app, '_tasklist_snapshot', process_names))
         if original_cli is not None:
             stack.enter_context(patch.object(app, '_run_mumu', cli))
         if original_subprocess is not None:

@@ -55,37 +55,63 @@ def _ds_event_label(words,event,shop):
     return [*words,(event,*hits[0])]
 
 
-def _zero_balance(app,task,row,words):
-    """Recover only a lone slashed zero. A missing digit is never a balance."""
-    if (gui.corner_balances(words) or not any('关闭时间' in t for t,_,_ in words)
-            or not gui.label_hits(words,task['identity']['name'])):
-        return row,words
+def read_corner_amount(app,row,words):
+    """Reread the entire printed amount, never infer one from price or change."""
+    if gui.corner_balances(words):return
     read=getattr(getattr(app,'_ocr_engine',None),'text_recognizer',None)
-    if not callable(read):return row,words
+    if not callable(read):return
     from poll_frames_v1 import image_of
     import cv2
     try:
         img=image_of(row['screenshot'])
-        if img is None or img.shape[:2]!=(1080,1920):return row,words
-        # The preceding cell must be empty, otherwise 10/100 could end in 0.
-        strip=img[41:75,1800:1852,:3].min(axis=2)>125
-        if strip[:,:24].any() or strip[:,24:].sum()<65:return row,words
+        if img is None or img.shape[:2]!=(1080,1920):return
+        # Right-aligned numeric cells. Stop at the gap before the currency
+        # icon. Reject partial cells and truncated suffixes (e.g. 31 -> 1).
+        strip=img[41:75,:,:3].min(axis=2)>125
+        count=0
+        for right in range(1848,1659,-21):
+            pixels=strip[:,right-21:right].sum()
+            if not pixels:break
+            if pixels<65 or count==8:return
+            count+=1
+        if not count:return
+        start=1848-count*21
         crops=[cv2.resize(img[y:b,x:r],None,fx=3,fy=3)
-               for x,y,r,b in ((1810,33,1859,80),(1818,38,1856,76))]
+               for x,y,r,b in ((start-4,36,1852,80),(start-9,38,1856,76))]
         values,_=read(crops)
-        if len(values)!=2 or not all(str(t).strip()=='0' and float(c)>=.94 for t,c in values):
-            return row,words
+        if len(values)!=2:return
+        digit=str(values[0][0]).strip()
+        if len(digit)==count and digit.isascii() and digit.isdigit() and str(int(digit))==digit and all(
+                str(t).strip()==digit and float(c)>=.94 for t,c in values):
+            return (digit,1837,58)
     except (OSError,ValueError,TypeError,KeyError,IndexError,cv2.error):
+        return
+
+
+def _zero_balance(app,task,row,words):
+    """Compatibility entry for the store shelf; validate the entire shelf too."""
+    if (not any('关闭时间' in t for t,_,_ in words)
+            or not gui.label_hits(words,task['identity']['name'])):
         return row,words
-    hit=('0',1837,58)
+    hit=read_corner_amount(app,row,words)
+    if not hit:return row,words
     checked=[*words,hit]
     if not gui.page_ready(task,checked):return row,words
-    return dict(row,items=[*row.get('items',[]),hit],balance_source='same_frame_zero_dual_read'),checked
+    source='same_frame_zero_dual_read' if hit[0]=='0' else 'same_frame_digit_dual_read'
+    return dict(row,items=[*row.get('items',[]),hit],balance_source=source),checked
 
 
 def route(app,out,event,task,run_id=None):
+    from daily_medal_home_recovery_v1 import is_home
     name=task['identity']['name']
     reread={}
+    def card(words):
+        from event_map_reuse_v1 import terminal_card,AmbiguousNavigation
+        try:point=terminal_card(words,event,strict=True)
+        except AmbiguousNavigation:return
+        if point:return point
+        hits=gui.label_hits(words,event)
+        if len(hits)==1 and hits[0][0]<700 and 470<hits[0][1]<800:return hits[0]
     def zoom(row,words,label,roi):
         from scan_retry_v1 import recover
         enlarged=recover(app,row['screenshot'],words,target=label,roi=roi)
@@ -97,12 +123,8 @@ def route(app,out,event,task,run_id=None):
         row,words=gui.observe(app,out,tag)
         if gui.page_ready(task,words):return row,words
         labels={t for t,_,_ in words}
-        if '干员' in labels and '基建' in labels and not gui.label_hits(words,event):
-            # A bad home banner isn't evidence for or against an event. Re-read it,
-            # then use the neutral Terminal and identify the actual event card there.
-            words=zoom(row,words,event,(1530,270,1910,386))
-        elif labels&{'attention','to-dolist','maintheme'} and len(
-                [(x,y) for x,y in gui.label_hits(words,event) if x<700 and 470<y<800])!=1:
+        if is_home(words):return row,words
+        if labels&{'attention','to-dolist','maintheme'} and not card(words):
             words=zoom(row,words,event,(0,465,710,815))
         elif '白日梦集' in labels and not gui.label_hits(words,name):
             words=zoom(row,words,name,(620,860,1220,1080))
@@ -135,17 +157,19 @@ def route(app,out,event,task,run_id=None):
         def only(points):
             return points[0] if len(points)==1 else None
         # Never click a shop tab or leave a partially recognised payment screen.
-        if any('关闭时间' in t or '售罄' in t or '库存' in t for t,_,_ in words):return 'hold',None
+        if any(k in t for t,_,_ in words for k in
+               ('关闭时间','售罄','库存','确认','取消','购买数量','支付','网络异常','正在连接')):return 'hold',None
+        if is_home(words):
+            return 'home',only(hits('终端'))
         if hits(name):
-            p=only([(x,y) for x,y in hits(name) if y>=900])
+            p=only(hits(name))
+            if p and p[1]<900 and not (p[1]>540 and hits('白日梦集') and hits('美梦时间')):p=None
             if p and hits(event) and hits(task['identity']['currency']):
                 return 'lobby',(p[0],p[1]-50)
             return 'hold',None
         if hits('白日梦集') and hits('美梦时间'):return 'lobby',None  # stay on this hub for visual review
         if {t for t,_,_ in words}&{'attention','to-dolist','maintheme'}:
-            return 'terminal',only([(x,y) for x,y in hits(event) if x<700 and 470<y<800])
-        if hits('干员') and hits('基建'):
-            return 'home',only([(x,y) for x,y in hits('终端') if x>900 and y<470])
+            return 'terminal',card(words)
         return 'unknown',None
     row,words=screen('initial');advanced=-1
     if gui.page_ready(task,words):return row
@@ -192,7 +216,7 @@ def boundary(run_id=None):
         with patch.object(app,'_find_real_maa_window',pinned):
             return start(app,item,once)
     def navigate(app,out,event,task):
-        if (event=='星星不愿入睡' and task.get('kind')=='event_store' and
+        if (not task.get('exchange_window') and event=='星星不愿入睡' and task.get('kind')=='event_store' and
                 (task.get('identity') or {}).get('name')=='星光集市'):
             return route(app,out,event,task,run_id)
         return original(app,out,event,task)

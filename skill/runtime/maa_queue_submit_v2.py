@@ -7,9 +7,120 @@ import time
 def wait_for_window(app,ua,*,timeout=95):
     until=time.monotonic()+timeout
     while time.monotonic()<until:
-        window=app._find_real_maa_window(ua)
+        window=_window(app,ua)
         if window:return window
         app.wait(1)
+    return None
+
+
+def _queue_name(name):
+    return str(name or '').strip().rsplit('.',1)[-1] in (
+        'TaskQueueViewModel','TaskQueue','一键长草','一键任务','长草')
+
+
+def _queue_tab(root,depth=0):
+    """Prefer the outer queue tab; a settings sub-tab containing 一键 is not a queue."""
+    if depth>5:return None,None
+    children=root.GetChildren()
+    tabs=[c for c in children if c.ControlTypeName=='TabItemControl' and _queue_name(c.Name)]
+    if len(tabs)>1:raise ValueError('ambiguous TaskQueue tab')
+    if tabs:return root,tabs[0]
+    for c in children:
+        if c.ControlTypeName=='TabItemControl':continue
+        parent,tab=_queue_tab(c,depth+1)
+        if tab is not None:return parent,tab
+    return None,None
+
+
+def _selected(parent,tab):
+    try:
+        selected=parent.GetSelectionPattern().GetSelection()
+        if len(selected)==1:return _queue_name(selected[0].Name)
+        if selected:return False
+    except Exception:
+        pass
+    try:return bool(tab.GetSelectionItemPattern().IsSelected)
+    except Exception:return None
+
+
+def _select_tab(tab):
+    try:
+        selector=tab.GetSelectionItemPattern()
+    except Exception:
+        selector=None
+    if selector is not None:selector.Select()
+    else:tab.GetInvokePattern().Invoke()
+
+
+def _window(app,ua):
+    root=app._find_real_maa_window(ua)
+    if root is None:
+        from maa_window_handle_v3 import find
+        root=find(ua,app.MAA_PATH)
+    return root
+
+
+def _same_window(app,ua,anchor):
+    window=_window(app,ua)
+    if not window or window.ProcessId!=anchor[0]:return None
+    if anchor[1] and getattr(window,'NativeWindowHandle',None)!=anchor[1]:return None
+    return window
+
+
+def _visible_link(root):
+    # The default queue action is the shallowest. Ignore disabled/hidden duplicates.
+    nodes=[root]
+    for _ in range(13):
+        level=[child for node in nodes for child in node.GetChildren()]
+        found=[]
+        for c in level:
+            if c.ControlTypeName!='ButtonControl' or 'Link' not in str(c.Name) or 'Start' not in str(c.Name):
+                continue
+            if not c.IsEnabled or getattr(c,'IsOffscreen',False):continue
+            r=c.BoundingRectangle
+            if r.right>r.left and r.bottom>r.top:found.append(c)
+        if found:return found[0] if len(found)==1 else None
+        if not level:break
+        nodes=level
+
+
+def _ready_link(app,ua,anchor):
+    switches=0
+    verified=False
+    for attempt in range(15):
+        if attempt:app.wait(.6 if attempt<4 else 2)
+        try:
+            root=_same_window(app,ua,anchor)
+            if not root:
+                app.log('MAA窗口已变化或已有任务，未提交','WARN')
+                return None
+            parent,tab=_queue_tab(root)
+            active=_selected(parent,tab) if tab is not None else None
+            if tab is not None and active is not True and (active is False or not switches):
+                if switches>=2:
+                    if attempt>=5:
+                        app.log('TaskQueue切换未生效，保留原窗口','WARN')
+                        return None
+                    continue
+                if app._maa_task_queue_running() is not False:return None
+                switches+=1
+                app.log(f'[MAA] 后台切回 TaskQueue ({switches}/2)，等选中结果')
+                _select_tab(tab)
+                continue
+            verified=verified or active is True
+            if active is None and (verified or (tab is None and attempt<9)):continue
+            if _visible_link(root) is None:continue
+            # A startup redirect can replace the view after the first match.
+            # Discard that control and re-read this window, not the entire desktop.
+            live=_same_window(app,ua,anchor)
+            if live is None:return None
+            parent,tab=_queue_tab(live)
+            current=_selected(parent,tab) if tab is not None else None
+            if current is False or (verified and current is not True):continue
+            button=_visible_link(live)
+            if button is not None:return button
+        except Exception as exc:
+            app.log('MAA窗口仍在加载，重新读取控件：'+type(exc).__name__,'WARN')
     return None
 
 
@@ -50,9 +161,12 @@ def submit(app, enabled_tasks=None):
 
     # 只接受真实 MAA.exe 拥有的窗口。Codex/WorkBuddy任务标题也可能包含
     # “MAA”，仅按标题匹配会把其他应用的按钮当成 Link Start。
-    maa = app._find_real_maa_window(ua)
+    maa = _window(app,ua)
 
     # 如果没找到, 启动MAA.exe并等待窗口出现
+    if not maa and app._maa_process_exists():
+        maa=wait_for_window(app,ua)
+        if not maa:return False
     if not maa:
         app.log("→ MAA未运行, 启动MAA.exe...")
         try:
@@ -73,116 +187,38 @@ def submit(app, enabled_tasks=None):
     # 日常控制同样不得置顶或抢用户鼠标键盘。
     app.wait(0.5)
 
-    # 🔴 2026-07-07 修复: 切到TaskQueue标签 (之前是空循环, Link Start在TaskQueue页才找得到)
-    # MAA可能在Copilot页(跑完作业后停在Copilot), 必须切回TaskQueue才能找到Link Start
-    import uiautomation as _ua
-    def _find_tab(root, depth=0):
-        if depth > 5: return None
-        for c in root.GetChildren():
-            name = str(c.Name)
-            if c.ControlType == _ua.ControlType.TabItemControl and ('TaskQueue' in name or '一键' in name or '长草' in name):
-                return c
-            r = _find_tab(c, depth+1)
-            if r: return r
-        return None
-    _tab = None
-    for tab_attempt in range(10):
-        # 冷启动时窗口已出现但内容树可能仍为空；每轮重取窗口避免缓存节点失效。
-        try:
-            maa = app._find_real_maa_window(ua) or maa
-            _tab = _find_tab(maa)
-        except Exception:
-            _tab = None
-        if _tab:
-            break
-        if tab_attempt < 9:
-            app.log(f"  TaskQueue页面尚未装载，刷新控件树 {tab_attempt + 1}/10", "WARN")
-            app.wait(2)
-    if _tab:
-        app.log("→ 切换到TaskQueue标签")
-        try:
-            _tab.GetSelectionItemPattern().Select()
-        except Exception:
-            try:
-                _tab.GetInvokePattern().Invoke()
-            except Exception as e:
-                app.log(f"❌ 无法在后台切换TaskQueue标签: {e}", "ERROR")
-                return False
-        app.wait(2)
-    else:
-        app.log("⚠️ 未找到TaskQueue标签, 尝试继续", "WARN")
-
-    # 🔴 找Link Start按钮 (加重试3次, MAA UI加载需要时间, 2026-06-29修复)
-    # 🔴 2026-06-29关键修复1: MAA窗口可能在副屏(left为负), 旧过滤r.left>100会漏掉!
-    # 🔴 2026-06-29关键修复2: 有多个Link Start按钮(d=3主页/d=6其他页), 必须选最浅深度的!
-    #   Link Start按钮真实名称="Link Start!"(带感叹号)
-    # MAA启动阶段可能重启ADB server；启动前先确保当前端口真实在册。
+    anchor=(maa.ProcessId,getattr(maa,'NativeWindowHandle',None))
     if not app._ensure_mumu_adb_connected():
         app.log("❌ MAA启动前MuMu ADB未连接", "ERROR")
         return False
-    link_btn = None
-    for find_attempt in range(15):
-        if find_attempt:
-            refreshed=app._find_real_maa_window(ua)
-            if not refreshed or refreshed.ProcessId!=maa.ProcessId:
-                app.log("MAA窗口归属变化，不提交队列","WARN")
-                return False
-            maa=refreshed
-        link_btn = None
-        best_depth = 99
-        def find_link(root, d=0):
-            nonlocal link_btn, best_depth
-            if d > 12 or d >= best_depth: return
-            for c in root.GetChildren():
-                if c.ControlTypeName == "ButtonControl":
-                    name = str(c.Name)
-                    if "Link" in name and "Start" in name and c.IsEnabled:
-                        try:
-                            r = c.BoundingRectangle
-                            if not (r.left == 0 and r.top == 0 and r.right == 0 and r.bottom == 0):
-                                if d < best_depth:
-                                    link_btn = c
-                                    best_depth = d
-                        except: pass
-                find_link(c, d+1)
-        find_link(maa)
-        if link_btn:
-            try:
-                r = link_btn.BoundingRectangle
-                app.log(f"  [Link Start] 找到按钮 d={best_depth} rect=({r.left},{r.top},{r.right},{r.bottom})")
-            except: pass
-            break
-        if find_attempt < 14:
-            app.log(f"  Link Start尚不可用(第{find_attempt+1}次), 刷新MAA UI...")
-            app.wait(2)
+    from maa_window_handle_v3 import temporary_layout
+    if app._maa_task_queue_running() is not False:return False
+    def missing_layout():
+        try:return _visible_link(maa) is None
+        except (OSError,RuntimeError,AttributeError):return True
+    with temporary_layout(app,anchor,needed=missing_layout):
+        return _invoke_queue(app,ua,anchor)
 
-    if link_btn:
-        # 只允许后台Invoke；禁止Click/移动鼠标，避免干扰用户操作。
-        try:
-            # 必须在Invoke之前切日志边界。MAA可能在Invoke返回前就写入
-            # TaskChainStart；若事后才记行号，等待器会漏掉启动事件并误报90秒未启动。
 
-            try:
-                with open(app.MAA_LOG, 'r', encoding='utf-8', errors='replace') as f:
-                    app._LAST_MAA_RUN_START_LINE = sum(1 for _line in f)
-            except Exception:
-                app._LAST_MAA_RUN_START_LINE = 0
-            app._LAST_MAA_RUN_LOG = ""
-            if not link_btn.IsEnabled or app._maa_task_queue_running() is not False:
-                app.log("队列状态或 Link Start 可用性变化，未提交","WARN")
-                return False
-            link_btn.GetInvokePattern().Invoke()
-            app.log("  [Link Start] Invoke()成功")
-        except Exception as e:
-            app.log(f"❌ Link Start后台调用失败(未使用鼠标): {e}", "ERROR")
-            return False
-        app.log("✅ MAA日常任务链已启动")
-        # TaskQueue 的 Link Start 也会把 MAA 配置窗带到前台。与 Copilot
-        # 保持同一条显示契约：后台 Invoke 启动后把游戏画面还给用户观看，
-        # 不使用鼠标点击，也不干预已经运行的 MAA 队列。
-        app.wait(1)
-        app._foreground_mumu_display()
-        return True
+def _invoke_queue(app,ua,anchor):
+    link_btn=_ready_link(app,ua,anchor)
+    if not link_btn:
+        app.log('未核实 TaskQueue 的 Link Start，未提交','WARN')
+        return False
 
-    app.log("❌ Link Start按钮未找到(约30秒恢复后)", "ERROR")
-    return False
+    # Mark the log boundary before invoking. An exception after Invoke is not
+    # proof of non-submission: let the owning worker reconcile its fresh log.
+    try:
+        with open(app.MAA_LOG,encoding='utf-8',errors='replace') as f:
+            app._LAST_MAA_RUN_START_LINE=sum(1 for _ in f)
+    except OSError:
+        app._LAST_MAA_RUN_START_LINE=0
+    app._LAST_MAA_RUN_LOG=''
+    if (app._maa_task_queue_running() is not False or not link_btn.IsEnabled
+            or getattr(link_btn,'IsOffscreen',False) or getattr(link_btn,'ProcessId',anchor[0])!=anchor[0]):return False
+    link_btn.GetInvokePattern().Invoke()
+    app.log('  [Link Start] Invoke()成功')
+    app.log("✅ MAA日常任务链已启动")
+    app.wait(1)
+    app._foreground_mumu_display()
+    return True

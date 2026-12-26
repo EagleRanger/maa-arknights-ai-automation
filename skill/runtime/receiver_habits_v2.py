@@ -5,6 +5,31 @@ import re
 import receiver_setup_v1 as setup
 
 ROUTINE={'startup','base','recruit','mall','award'}
+TRUST_MODES=('builtin','existing','off')
+TRUST_SLOTS=('rooms','chief','B1','B2','B3','B4')
+
+
+def trust_choice(value):
+    """A split owns a strict subset. Never import or schedule a player's script."""
+    if value in TRUST_MODES:
+        return value
+    if not isinstance(value,dict) or set(value)!={'mode','builtin'} or value['mode']!='merge':
+        raise ValueError('信赖轮换请选择内置、结合个人方案、沿用或关闭；合并须指定内置负责的位置')
+    slots=value['builtin']
+    if (not isinstance(slots,list) or not 0<len(slots)<len(TRUST_SLOTS)
+            or any(k not in TRUST_SLOTS for k in slots) or len(slots)!=len(set(slots))):
+        raise ValueError('仅列出内置接管的部分位置：rooms、chief、B1 至 B4，不重复；全部交给内置请选 builtin')
+    return 'merge'
+
+TRUST_NOTICE='标准日常收完可领信赖后，自动将活动室使用者、基建总副手和楼层副手中已达200%者换为未满干员。未满保留，不召回、不动工作排班，可关闭。'
+
+
+def trust_notice(policy):
+    if not policy.get('enabled'):return None
+    if policy['mode']!='merge':return TRUST_NOTICE
+    labels={'chief':'总副手','rooms':'活动室'}
+    selected='、'.join(labels.get(k,k+'副手') for k in policy['builtin'])
+    return f'收完信赖后，内置仅对{selected}执行满200%换人，其余按原安排，不动工作排班。'
 
 
 def location(root,data):
@@ -17,8 +42,11 @@ def location(root,data):
 
 def validate(choice,data):
     from receiver_goals_v1 import BY_GOAL,daily_steps
-    if not isinstance(choice,dict) or set(choice)-{'daily','report','max_attempts','favorites'}:
-        raise ValueError('偏好只接受 daily、report、max_attempts、favorites，不保存指令、账号或消费授权')
+    if not isinstance(choice,dict) or set(choice)-{'daily','report','max_attempts','favorites','trust_rotation','mechanist'}:
+        raise ValueError('偏好只接受 daily、report、max_attempts、favorites、trust_rotation、mechanist，不保存指令、账号或消费授权')
+    if choice.get('mechanist','off') not in ('builtin','existing','off'):
+        raise ValueError('机械师仅允许 builtin、existing 或 off，不在日常增加战斗')
+    if 'trust_rotation' in choice:trust_choice(choice['trust_rotation'])
     if 'daily' in choice:
         chain=choice['daily']
         if (not isinstance(chain,list) or not chain or any(not isinstance(n,str) or n not in ROUTINE for n in chain)
@@ -46,6 +74,33 @@ def load(root,data):
     return validate(saved['preferences'],data)
 
 
+def rotation(root,data,prefs=None):
+    """Only initialisation stamps the default. An upgraded binding is not new."""
+    if prefs is None:prefs=load(root,data)
+    path=root/setup.BINDING
+    binding=setup.read(path) if path.is_file() else {}
+    if binding.get('local_project'):
+        return dict(mode='paired',enabled=False,source='project')
+    choice=prefs.get('trust_rotation',binding.get('trust_rotation_default','pending'))
+    mode=trust_choice(choice) if choice!='pending' else 'pending'
+    slots=choice['builtin'] if mode=='merge' else TRUST_SLOTS if mode=='builtin' else ()
+    custom='daily' in prefs or 'daily_modules' in data
+    return dict(mode=mode,enabled=bool(slots) and not custom,
+                builtin=[k for k in TRUST_SLOTS if k in slots],
+                untouched=[k for k in TRUST_SLOTS if k not in slots],
+                source='preference' if 'trust_rotation' in prefs else 'first_use' if mode!='pending' else 'legacy',
+                scope='standard_only',custom_daily=custom)
+
+
+def mechanist(root,data,prefs=None):
+    if prefs is None:prefs=load(root,data)
+    path=root/setup.BINDING
+    binding=setup.read(path) if path.is_file() else {}
+    mode='paired' if binding.get('local_project') else prefs.get('mechanist',binding.get('mechanist_default','pending'))
+    return dict(mode=mode,enabled=mode=='builtin' and 'daily' not in prefs and 'daily_modules' not in data,
+                battle=False,ask_on_upgrade=mode=='pending')
+
+
 def effective(root,data):
     prefs=load(root,data)
     result=dict(data)
@@ -57,11 +112,16 @@ def effective(root,data):
 def summary(root,data,prefs=None):
     if prefs is None:prefs=load(root,data)
     return dict(daily=prefs.get('daily',data.get('daily_modules','standard')),
+                trust_rotation=rotation(root,data,prefs),
+                mechanist=mechanist(root,data,prefs),
                 base_plan=data.get('base_plan') or None,max_attempts=prefs.get('max_attempts',data.get('max_attempts',5)),
                 trade_first=data.get('trade_first') is True,
                 report=prefs.get('report','brief'),favorites=prefs.get('favorites',[]),
                 activity_extra=bool(data.get('enable_event_toolbox_in_daily')),
                 finite_currency=bool(data.get('enable_event_toolbox_in_daily') and data.get('allow_finite_event_currency')),
+                activity_exchange=('auto' if data.get('auto_event_currency') is True else
+                                   'finite' if data.get('allow_finite_event_currency') else
+                                   'free' if data.get('enable_event_toolbox_in_daily') else 'off'),
                 periodic_sss=bool(data.get('enable_sss_in_daily')),resources=data.get('resources',{}))
 
 
@@ -153,7 +213,7 @@ def command(root,change=None,*,apply=False):
         if change is not None:
             validate({k:v for k,v in change.items() if v is not None},original)
             for k,v in change.items():
-                if k not in ('daily','report','favorites','max_attempts'):raise ValueError('不支持的设置项')
+                if k not in ('daily','report','favorites','max_attempts','trust_rotation','mechanist'):raise ValueError('不支持的设置项')
                 if v is None:plan.pop(k,None)
                 else:plan[k]=v
             validate(plan,original)

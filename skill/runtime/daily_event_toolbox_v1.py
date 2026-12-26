@@ -195,9 +195,164 @@ def daily_step_result(task, result):
     return row
 
 
+def exchange_packet(app,run_id,now):
+    """After combat ends only the original shop and earned rewards remain eligible."""
+    from activity_phase_v1 import account_proof
+    s=app._RUN_SUMMARY
+    if (not isinstance(run_id,str) or not re.fullmatch(r'[\w-]{1,120}',run_id)
+            or not callable(getattr(app,'_maa_install_root',None))
+            or not getattr(app,'_RUN_MUTEX_HANDLE',None) or app._maa_task_queue_running() is not False
+            or s.get('stamina_error') or s.get('stamina_flow_blocked')
+            or (s.get('stamina_flow_control') or {}).get('status')=='blocked'
+            or (s.get('page_attention') or {}).get('needs_attention')):return
+    install=Path(app._maa_install_root())
+    client=getattr(app,'_EVENT_TOOLBOX_CALENDAR_CLIENT','Official')
+    calendar=read_message(install/'cache/gui/StageActivityV2.json').get(client,{})
+    seasons=read_message(PROFILES).get('seasons',{})
+    candidates=[]
+    for story in (calendar.get('sideStoryStage') or {}).values():
+        a=story.get('Activity') or {}
+        name=a.get('StageName')
+        if not name:continue
+        start,end=window(a)
+        season=seasons.get(name+'|'+start.astimezone(CN).isoformat(),{})
+        closes=(season.get('shop') or {}).get('closes')
+        if closes and end<now<datetime.fromisoformat(closes):
+            candidates.append((closes,name,start,end))
+    if not candidates:return
+    proof=account_proof(app)
+    if not proof and app.goto_main_menu() is True:proof=account_proof(app)
+    if not proof:raise ValueError('商店兑换期账号未核实')
+    account,home=proof
+    for closes,name,start,end in sorted(candidates):
+        packet=prepare_packet(install,name,now,app._maa_version_from_deps(str(install)),
+                              run_id,account['uid'],client=client)
+        tasks=(packet or {}).get('tasks') or []
+        if len(tasks)!=1 or tasks[0].get('status')!='requires_live_validation':continue
+        task=tasks[0]
+        if task.get('kind')!='event_store' or not task.get('identity'):continue
+        scope=dict(account=packet['account_scope'],package=app.PKG,event=name,
+                   start=start.isoformat(),closes=closes,stock=task['progress_key'],
+                   spending=getattr(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',True) is True,
+                   exchange=getattr(app,'_AUTO_EVENT_CURRENCY',None))
+        stamp=exchange_stamp(app,scope)
+        done=read_message(stamp)
+        if done.get('scope')==scope and done.get('closed') is True:
+            source=done.get('source','')
+            if re.fullmatch(r'[\w-]{1,120}',source):
+                prior=read_message(stamp.parent.parent/source/'plan.json')
+                if (prior.get('run_id')==source and prior.get('exchange')==scope
+                        and prior.get('status') in ('verified_skip','effect_verified')):
+                    # Revisit only an older, verified materials-only closeout
+                    # with change left. Never use its balance to place an order.
+                    rows=prior.get('results') or []
+                    row=rows[0] if len(rows)==1 else {}
+                    left=(row.get('stop') or {}).get('before')
+                    if not (scope['spending'] and scope['exchange'] is not False
+                            and row.get('kind')=='infinite_material'
+                            and row.get('cashout_allowed') is not True
+                            and row.get('last_event_day') is False
+                            and type(left) is int and left>0):continue
+        task['exchange_window']=True
+        packet.update(exchange=scope,home_evidence=str(home))
+        return packet
+
+
+def exchange_stamp(app,scope):
+    return Path(app.OUTPUT_DIR)/'daily_event_extras'/'exchange_closed'/(scope['stock']+'.json')
+
+
+def earned_rewards(app,packet,folder,now):
+    """Only on the already-authorized daily path, never reopen a stage."""
+    from account_progress_v1 import AccountProgress
+    from activity_phase_v1 import read_complete
+    import event_toolbox_gui_v1 as gui
+    from event_map_reuse_v1 import _clear_navigation
+    scope=packet['exchange']
+    task=packet['tasks'][0]
+    name=packet['event']
+    def idle():
+        if not getattr(app,'_RUN_MUTEX_HANDLE',None) or app._maa_task_queue_running() is not False:
+            raise ValueError('控制权或队列改变')
+    def check(ok,message):
+        if not ok:raise ValueError(message)
+    from event_shop_settlement_v1 import store_lock
+    idle()
+    check(not store_lock(folder)[0].exists() and not (folder/'action.json').exists(),'原商店支付待对账')
+    check(now<datetime.fromisoformat(scope['closes']),'商店已关闭')
+    from activity_phase_v1 import account_proof
+    proof=account_proof(app)
+    check(proof and sha256((getattr(app,'_EVENT_TOOLBOX_CALENDAR_CLIENT','Official')+':'+proof[0]['uid']).encode()).hexdigest()==scope['account'],'兑换账号变化')
+    store=AccountProgress(Path(app.BASE)/'runtime_state/accounts',proof[0])
+    for fact in store.read()['facts'].values():
+        if fact.get('theme')!=name or fact.get('capability')!='event_tasks_medals':continue
+        if not datetime.fromisoformat(scope['start'])<=datetime.fromisoformat(fact['observed_at'])<=now:continue
+        params=dict(theme=name,capability='event_tasks_medals',revision=fact['revision'])
+        if fact.get('status')!='verified_complete' or not fact.get('evidence'):continue
+        source=read_message(store.folder/fact['evidence'][0]['path'])
+        cached=read_complete((store,proof[1],params),source.get('objectives') or [])
+        if cached:
+            return dict(status='verified',source='tasks_medals',tasks=cached['tasks'],
+                        medals=cached['medals'],verified_from=cached['run_id'],claimed_buttons=0)
+    check(app._plan_allows('event_task_claim'),'本次未启用活动任务领取')
+    labels=read_message(Path(__file__).with_name('event_ui_history.json')).get(name,{}).get('tasks') or []
+    label=task['identity']['name']
+    _,words=gui.observe(app,folder,'reward_start')
+    lobby=gui.open_lobby(app,folder,words,name,task,label)
+    check(lobby and _clear_navigation(lobby[1]),'未到本期活动大厅')
+    if not labels:
+        labels=[t for t,x,y in lobby[1] if re.fullmatch(r'活动任务|任务列表|任务奖励|活动任务奖励|[\u4e00-\u9fff]{2,7}任务单',t)]
+    hits={p for text in labels for p in gui.label_hits(lobby[1],text)}
+    check(len(hits)==1,'未确认唯一活动任务入口')
+    idle()
+    app.tap(*hits.pop());app.wait(2)
+    count=empty=0
+    for n in range(20):
+        idle()
+        frame,rows=gui.observe(app,folder,'reward_check_'+str(n))
+        check(any(gui.label_hits(rows,t) for t in labels) and _clear_navigation(rows),'任务页面未确认')
+        buttons=[(x,y) for t,x,y in rows if t in ('一键领取','领取全部','全部领取')]
+        if not buttons:buttons=[(x,y) for t,x,y in rows if t in ('领取','领取奖励') and 900<x<1880]
+        if not buttons:
+            check(not any('待领取' in t for t,x,y in rows),'有待领取但未定位到按钮')
+            empty+=1
+            if empty==2:break
+            app.wait(1)
+            continue
+        empty=0
+        idle();app.tap(*buttons[0]);app.wait(2)
+        check(app._drain_reward_sequence(),'领取后未确认到账，不能重复领取')
+        count+=1
+    check(empty==2,'活动任务仍待核实')
+    idle();app.back();app.wait(2)
+    _,words=gui.observe(app,folder,'reward_lobby')
+    check(len(gui.label_hits(words,label))==1 and _clear_navigation(words),'领奖后未回大厅')
+    return dict(status='verified',source='task_page',claimed_buttons=count,evidence=frame['screenshot'])
+
+
 def stage(app,run_id):
     packet=task_packet(app,run_id,datetime.now(CN))
-    if not packet:return True
+    if packet:
+        if not _run_packet(app,run_id,packet):return False
+        current=app._RUN_SUMMARY.get('event_toolbox_tail') or {}
+        if current.get('status') not in ('verified_skip','effect_verified'):return True
+    # A new playable event can coexist with a previous shop. Keep both
+    # payment records separate without launching another game or daily.
+    closing_id=run_id+'-exchange' if packet else run_id
+    closing=exchange_packet(app,closing_id,datetime.now(CN))
+    if not closing:return True
+    if packet:closing['parent_daily']=run_id
+    ok=_run_packet(app,closing_id,closing)
+    if packet:
+        tail=app._RUN_SUMMARY['event_toolbox_tail']
+        current['exchange_tail']=tail
+        if tail.get('status') not in ('verified_skip','effect_verified'):
+            current['status']='needs_effect_review'
+        app._RUN_SUMMARY['event_toolbox_tail']=current
+    return ok
+
+
+def _run_packet(app,run_id,packet):
     out=Path(app.OUTPUT_DIR)/'daily_event_extras'/run_id/'plan.json'
     for task in packet['tasks']:
         if not (task.get('game_page') or {}).get('required_scores'):continue
@@ -217,35 +372,80 @@ def stage(app,run_id):
     # finite store does not require an earlier purchase to prove permission.
     reviewing=os.environ.get('ARK_EVENT_TOOLBOX_VALIDATE')=='1'
     from event_toolbox_gui_v1 import attempt
-    if prior.get('results'):return True  # interrupted/unknown submissions must be reconciled first
+    if prior.get('results'):
+        # Re-entering the same step is a read, never a new submission.
+        if prior.get('account_scope')!=packet.get('account_scope'):
+            raise ValueError('existing event plan belongs to another account')
+        summary['status']=prior.get('status','pending')
+        return True
+    if packet.get('exchange'):
+        try:
+            rewards=earned_rewards(app,packet,out.parent/'step-0',datetime.now(CN))
+        except (OSError,KeyError,ValueError,TypeError) as exc:
+            packet.update(status='needs_review',reward_problem=str(exc))
+            summary.update(status='needs_review',detail=str(exc))
+            atomic_json(out,packet)
+            return app._maa_task_queue_running() is False
+        packet['earned_rewards']=summary['earned_rewards']=rewards
+        atomic_json(out,packet)
     packet['results']=[]
     for i,task in enumerate(packet['tasks']):
+        # A player who selected free activities has no purchase to reconcile.
+        # This is a per-run opt-out, never a sold-out or season-complete flag.
+        if task['kind']=='event_store' and getattr(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',True) is not True:
+            packet['results'].append(dict(id=task['id'],status='account_budget_not_enabled',
+                submitted=False,whole_store_empty=False))
+            continue
         if not reviewing and packet['account_scope'].startswith('run:'):
             packet['results'].append(dict(id=task['id'],status='account_unverified'));continue
-        if task['kind']=='event_store' and getattr(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',True) is not True:
-            packet['results'].append(dict(id=task['id'],status='account_budget_not_enabled'));continue
         completed=read_message(Path(app.OUTPUT_DIR)/'daily_event_extras'/'completed'/(task['progress_key']+'.json'))
-        if completed.get('progress_key')==task['progress_key'] and completed.get('scope_complete') is True:
+        from event_infinite_store_v1 import policy,dispatch
+        folder=out.parent/('step-'+str(i))
+        pool=(not reviewing and task.get('kind')=='event_store' and policy(folder,task,datetime.now(CN),app=app))
+        if not pool and completed.get('progress_key')==task['progress_key'] and completed.get('scope_complete') is True:
             packet['results'].append(dict(id=task['id'],status='verified_skip',source=completed['run_id']));continue
         known_store=(task.get('kind')=='event_store' and task.get('id')=='SS@Store@Begin'
                      and task.get('finite_only') is True and task.get('identity')
                      and task.get('status')=='requires_live_validation'
                      and getattr(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',False) is True
                      and all(r.get('status') in ('verified_skip','effect_verified') for r in packet['results']))
-        admitted=known_store or flow_admitted(out.parent.parent,task,packet)
+        admitted=known_store or bool(pool and packet.get('exchange')) or flow_admitted(out.parent.parent,task,packet)
         if not reviewing and not admitted:
             packet['results'].append(dict(id=task['id'],status='requires_supervised_first_run'));continue
         if task['kind']=='event_store' and any(r.get('submitted') is True for r in packet['results']):
             if app.claim_event_task_rewards({'name':packet['event'], **next((a for a in getattr(app,'ACTIVE_EVENTS',[])
                 if key(a.get('name'))==key(packet['event'])),{})}) is not True:
                 packet['results'].append(dict(id=task['id'],status='rewards_unverified'));break
-        r=attempt(app,out.parent/('step-'+str(i)),packet['event'],task)
+        if pool:
+            r=dispatch(app,folder,packet['event'],task)
+            if r is None:r=dict(status='needs_review',submitted=False,detail='兑换范围变化')
+        else:
+            # Only a real daily store may continue a verified finite scan.
+            with patch.object(app,'_DAILY_POOL_STEP',str(folder.resolve()) if
+                              not reviewing and task['kind']=='event_store' and all(
+                              x['status'] in ('verified_skip','effect_verified') for x in packet['results'])
+                              else None,create=True):
+                r=attempt(app,folder,packet['event'],task)
         packet['results'].append(daily_step_result(task,r));atomic_json(out,packet)
         if r.get('submitted') is not False and r.get('gui_pid') and (r.get('native_return')!='completed' or app._maa_task_queue_running() is not False):
             summary['status']='needs_owner_reconciliation'
             return False  # never launch a second MAA queue over an unresolved submission
-    packet['status']=('verified_skip' if all(r['status']=='verified_skip' for r in packet['results']) else 'needs_effect_review')
+    states={'verified_skip' if r['status']=='account_budget_not_enabled'
+            and r.get('submitted') is False else r['status'] for r in packet['results']}
+    packet['status']=('verified_skip' if states=={'verified_skip'} else
+                      'effect_verified' if states and states<={'verified_skip','effect_verified'} else 'needs_effect_review')
     summary['status']=packet['status'];atomic_json(out,packet)
+    if packet.get('exchange') and packet['status'] in ('verified_skip','effect_verified'):
+        result=packet['results'][0]
+        if (result.get('status')=='account_budget_not_enabled'
+                and packet['earned_rewards']['source']=='task_page' and app.goto_main_menu() is not True):
+            summary['status']='needs_review'
+            return False
+        if (result.get('status') in ('verified_skip','account_budget_not_enabled')
+                or (result.get('stop') or {}).get('status')=='no_affordable_offer'):
+            atomic_json(exchange_stamp(app,packet['exchange']),dict(scope=packet['exchange'],
+                        source=run_id,closed=True))
+            summary['exchange_closed']=True
     return True
 
 

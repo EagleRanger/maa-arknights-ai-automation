@@ -16,7 +16,8 @@ CONTEXT = 'ARK_RECEIVER_MAA_CONTEXT'
 DIRECT = frozenset(('observe','navigation.home','tutorial.ai','module.audit','goal.module',
                     'operator.module.inspect','operator.paradox','vouchers.inspect','goal.red_catalyst',
                     'activity.signin','activity.press','activity.rewards','goal.activity_rewards',
-                    'roguelike.inspect','roguelike.rewards','roguelike.growth','reclamation.rewards','base.room.trust'))
+                    'roguelike.inspect','roguelike.rewards','roguelike.growth','reclamation.rewards','base.room.trust',
+                    'goal.mechanist'))
 
 
 def read(path):

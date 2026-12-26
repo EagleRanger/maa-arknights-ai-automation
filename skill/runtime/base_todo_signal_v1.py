@@ -30,6 +30,19 @@ def native_bell(app,path):
                 score=float(score),source='MAA.InfrastNotification')
 
 
+def visible_bell(path,items,bell):
+    """A toast can darken the bell without changing its template correlation."""
+    if not bell or any(1500<x and 80<y<245 and '获得' in str(t) for t,x,y in items):
+        return False
+    frame=image(path,cv2.IMREAD_COLOR)
+    if frame is None or frame.shape[:2]!=(1080,1920):return False
+    x,y=bell['x'],bell['y']
+    if not (1680<x<1885 and 32<y<429):return False
+    tile=frame[y-28:y+28,x-32:x+32]
+    blue=cv2.inRange(cv2.cvtColor(tile,cv2.COLOR_BGR2HSV),(85,75,80),(125,255,255))
+    return np.mean(blue>0)>.25 and np.mean(np.all(tile>175,axis=2))>.05
+
+
 def white_shapes(im):
     mask=cv2.inRange(cv2.cvtColor(im,cv2.COLOR_BGR2HSV),(0,0,178),(180,92,255))
     return cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]
@@ -118,6 +131,7 @@ def drain_panel(app,row,other_actions,*,limited=False,first=None):
     seen=set()
     history=row['steps']
     pending=None
+    overview_bell=None
     retry=0
     for i in range(12):
         if app._maa_task_queue_running() is not False:
@@ -157,6 +171,24 @@ def drain_panel(app,row,other_actions,*,limited=False,first=None):
                             row.update(complete=True,panel_closed=True,one_click_collectables_cleared=True,
                                        remaining_notifications_not_assumed_zero=True,empty_verification=[str(p),str(confirm)])
                             return True
+            # Only reopen the navigation control. Never re-submit a free action.
+            last=overview_bell
+            overview_bell=None
+            if (not history and not pending and not seen and first is None and row.get('bell')
+                and not row.get('bell_reopened') and not problem and not known and not choices and not other
+                and str(p)!=row.get('before') and overview(items)):
+                current=native_bell(app,p)
+                if visible_bell(p,items,current):
+                    overview_bell=(str(p),current['x'],current['y'])
+                    if (last and last[0]!=str(p) and abs(last[1]-current['x'])<=4
+                        and abs(last[2]-current['y'])<=4):
+                        if app._maa_task_queue_running() is not False:
+                            row['reason']='queue_not_idle';return False
+                        row['bell_reopened']=dict(first=last[0],second=str(p),target=current)
+                        app.tap(current['x'],current['y'])
+                        app.wait(2)
+                        retry=0
+                        continue
             retry+=1
             row.setdefault('panel_rechecks',[]).append(dict(frame=str(p),reason=problem or 'unchanged_or_unreadable'))
             if retry<=2:

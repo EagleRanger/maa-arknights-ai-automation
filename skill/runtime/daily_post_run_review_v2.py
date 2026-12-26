@@ -25,21 +25,44 @@ def startup_review(bootstrap_path, *, root):
     summary = manifest.get('run_summary') or {}
     login = summary.get('login_visual') or {}
     if (manifest.get('run_id') != run or not manifest.get('finished_at')
-            or manifest.get('business_complete') is True or login.get('home_verified') is not False
+            or manifest.get('business_complete') is True or boot.get('business_complete') is True
             or not summary.get('run_evidence_boundary')):
+        raise ValueError('only precise failed-startup receipts use fallback review')
+    gate = summary.get('environment_gate') or {}
+    startup = summary.get('environment_startup') or {}
+    if gate.get('status') == 'failed_before_game_action':
+        # Before login there is no login_visual. Require positive same-run zero-action
+        # evidence; a missing report or a failed cleanup is not sufficient.
+        actions = gate.get('game_actions')
+        if (gate.get('verified') is not True or type(actions) is not int or actions != 0
+                or gate.get('finalisation_policy') != 'cleanup_and_report_only'
+                or startup.get('status') != 'failed' or not startup.get('reason')
+                or login or manifest.get('execution_accounting')
+                or any(row.get('business_complete') is not False
+                       or row.get('status') != 'partial_or_blocked' for row in (boot, manifest))
+                or any(summary.get(k) for k in ('event', 'annihilation', 'final_daily_completed',
+                                                'battle_result', 'remaining_sanity_use'))):
+            raise ValueError('inconsistent pre-game failure evidence')
+        finding = dict(kind='environment_startup_failed', detail='游戏动作前环境未就绪',
+                       evidence=startup, gate=gate)
+        action = '核实环境故障及实例释放，按原授权接回未做项；复盘不触发重跑'
+    elif login.get('home_verified') is False:
+        finding = dict(kind='startup_home_unverified', detail='登录未到首页，未进入日常业务',
+                       evidence=login)
+        action = '项目修复登录首因并验证，再仅接续未完成日常；不读取旧日报补成完成'
+    else:
         raise ValueError('only precise failed-startup receipts use fallback review')
     result = dict(schema_version=1, component=COMPONENT, run_id=run,
         status='needs_project_review', needs_project_review=True,
         source_manifest=str(path), source_report=None,
         source_sha256={str(path): sha, str(bootstrap_path): boot_sha},
         source_finished_at=manifest['finished_at'],
-        findings=[dict(kind='startup_home_unverified', detail='登录未到首页，未进入日常业务',
-                       evidence=login)],
+        findings=[finding],
         observations=dict(cleanup_verified=manifest.get('cleanup_verified'),
                           sanity=None, battle_effects_not_inferred=True),
         game_actions=0, source_reports_changed=False, automatic_code_changes=False,
         automatic_lesson_promotion=False,
-        next_action='项目修复登录首因并验证，再仅接续未完成日常；不读取旧日报补成完成')
+        next_action=action)
     destination = root / 'outputs/module_reviews' / (run + '.post-v2.json')
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():

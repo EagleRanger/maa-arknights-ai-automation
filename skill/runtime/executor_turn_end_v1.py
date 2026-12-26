@@ -1,13 +1,14 @@
 """A run-scoped observer of native Codex turn-end metadata; never sends messages or game inputs."""
-import json,os,sqlite3,subprocess,sys,time
+import json,os,re,sqlite3,subprocess,sys,time
 from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime
 from uuid import UUID,uuid4
 from ark_host.cooperation_v1 import atomic_json,read_message
-from executor_result_notice_v1 import folder,confirm,show
+from executor_result_notice_v1 import (CLEANUP_ISSUES,blocking_reasons,folder,confirm,show,instruction as instruction_pending,
+                                       verified_store_closeout)
 
-def events(stream,stop):
+def _native_events(stream,stop):
     # Skip oversized tool/image records without loading them. Keep incomplete lines for the next read.
     while stream.tell()<stop:
         start=stream.tell();line=stream.readline(min(262144,stop-start))
@@ -21,16 +22,21 @@ def events(stream,stop):
         if r.get('type')=='event_msg':
             p=r.get('payload') or {}
             if p.get('type') in ('task_started','task_complete','turn_aborted'):
-                yield p.get('type'),p.get('turn_id')
+                yield p
 
-def current(root,previous_thread=None):
+
+def events(stream,stop):
+    for payload in _native_events(stream,stop):
+        yield payload.get('type'),payload.get('turn_id')
+
+def current(root,previous=None):
     contract=root/'.project-reasoning/AUTOMATION_HANDOFF.json'
     record=read_message(contract)
     thread=(record.get('current_daily_continuation') or {}).get('execution_thread_id')
     if (not thread and (not contract.exists() or record.get('origin')=='local_user_configuration')
             and read_message(root/'SOURCE_MANIFEST.json').get('kind')=='source-integrity-only'):
         thread=os.environ.get('CODEX_THREAD_ID')  # optional native end signal for this chat only
-    if not thread:thread=previous_thread
+    if not thread and previous:thread=previous.get('thread')
     if not thread:return None
     if thread!=os.environ.get('CODEX_THREAD_ID'):return None
     UUID(thread)
@@ -42,8 +48,15 @@ def current(root,previous_thread=None):
     path=Path(row[0]).resolve()
     if path.suffix!='.jsonl' or not path.name.endswith(thread+'.jsonl'):return None
     with path.open('rb') as f:
-        stat=os.fstat(f.fileno());end=stat.st_size;f.seek(max(0,end-16*1024*1024))
-        if f.tell():f.readline(262144)
+        stat=os.fstat(f.fileno());end=stat.st_size
+        # A long live turn may save more than 16 MB after task_started. On
+        # the same original file and inode use its prior known record boundary.
+        if (previous and previous.get('thread')==thread and previous.get('path')==str(path)
+                and previous.get('inode')==stat.st_ino and 0<=previous.get('offset',-1)<=end):
+            f.seek(previous['offset'])
+        else:
+            f.seek(max(0,end-16*1024*1024))
+            if f.tell():f.readline(262144)
         turn=None
         for what,tid in events(f,end):
             if what=='task_started':turn=tid
@@ -95,6 +108,33 @@ if($r.ReturnValue -ne 0){throw "observer launch: $($r.ReturnValue)"}; $r.Process
     if p.returncode:raise OSError((p.stderr.strip() or 'observer launch failed')[:450])
     return int(p.stdout.strip())
 
+def _recipient(root,thread):
+    """A standalone installation has no developer chat; keep the original local binding."""
+    record=read_message(root/'.project-reasoning/AUTOMATION_HANDOFF.json')
+    selected=(record.get('current_daily_continuation') or {}).get('execution_thread_id')
+    return bool(thread and (selected==thread or (not selected and
+            (not record or record.get('origin')=='local_user_configuration') and
+            read_message(root/'SOURCE_MANIFEST.json').get('kind')=='source-integrity-only')))
+
+
+def _reusable(root,run,saved,end):
+    """Re-open the original cursor, never the caller's turn or a past game day."""
+    if (not saved or end.get('turn')!=saved.get('turn')
+            or end.get('event') not in ('task_complete','task_failed')
+            or not run.startswith(datetime.now().strftime('daily-%Y%m%d-'))
+            or not instruction_pending(root,run)):return False
+    if (not _recipient(root,saved.get('thread'))
+            or saved.get('session_id')!=desktop_session()):return False
+    home=Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex').resolve()
+    from contextlib import closing
+    with closing(sqlite3.connect((home/'state_5.sqlite').as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
+        row=db.execute('select rollout_path from threads where id=?',(saved['thread'],)).fetchone()
+    if not row:return False
+    p=Path(row[0]).resolve()
+    return (p==Path(saved['path']) and p.name.endswith(saved['thread']+'.jsonl')
+            and p.stat().st_ino==saved['inode'] and 0<=saved['offset']<=p.stat().st_size)
+
+
 def arm(root,run,*,existing=False,continuation=None):
     d=folder(root,run)
     try:
@@ -117,9 +157,14 @@ def arm(root,run,*,existing=False,continuation=None):
                 d=d/segment
         saved=read_message(d/'turn.json')
         if existing and not saved:return False
-        if (d/'claimed.json').exists() or (d/'observed_end.json').is_file():return False
+        if (folder(root,run)/'claimed.json').exists():return False
         if saved and _ready(d,saved['turn']):return True
-        binding=current(root,previous['thread']) if previous else current(root)
+        end=read_message(d/'observed_end.json')
+        if end:
+            if previous or not existing or not _reusable(root,run,saved,end):return False
+            binding=saved
+        else:
+            binding=current(root,previous) if previous else current(root)
         if previous:
             if not binding or binding['thread']!=previous['thread'] or binding['turn']==previous['turn']:return False
             binding.update(continuation=str(continuation),source_turn=previous['turn'])
@@ -142,75 +187,158 @@ def arm(root,run,*,existing=False,continuation=None):
         if d.is_dir():atomic_json(d/'observer_start_error.json',dict(error=str(e),at=datetime.now().astimezone().isoformat()))
         return False
 
+def blocking_page_attention(outs,run,report):
+    row=(report.get('run_summary') or {}).get('page_attention') or {}
+    if not row.get('needs_attention'):
+        return False
+    ref=row.get('path')
+    if not isinstance(ref,str) or not ref:
+        return True
+    # Only a same-run event explicitly classified nonblocking may be ignored.
+    source=outs/'event_page_attention'/Path(ref).name
+    event=read_message(source)
+    return not (event.get('run_id')==run and event.get('blocks_daily') is False
+                and event.get('affected_scope')=='activity_signin')
+
+
 def settled(root,run):
     outs=root/'outputs';r=read_message(folder(root,run)/'pending.json').get('report') or {}
     m=read_message(outs/'run_manifests'/(run+'.json'))
-    if not m.get('finished_at') or not m.get('cleanup_verified') or m.get('run_id')!=run:return False
+    if blocking_reasons(root,run,busy=lambda:False):return False
     if r.get('decision_requests') or r.get('has_error') or m.get('remaining') or m.get('unfinished_steps'):return False
-    if (m.get('business_complete') is True and r.get('workflow_completed') is True and not r.get('domain_issues')
-            and not ((r.get('run_summary') or {}).get('page_attention') or {}).get('needs_attention')):return True
-    # The original segment is immutable. Resolve only its specific shop issue, not other missing work.
-    if set(r.get('domain_issues') or [])!={'当期小游戏／有限库存商店尚待核实；不重打日常关卡'}:return False
+    if blocking_page_attention(outs,run,r):return False
+    if m.get('business_complete') is True and r.get('workflow_completed') is True and not r.get('domain_issues'):return True
+    # The original segment is immutable. Resolve only the explicitly evidenced
+    # shop and cleanup gaps, not any other missing work.
     from event_store_review_v1 import store_feedback
     paid=store_feedback(outs,run) or {}
-    if paid.get('status')!='purchase_verified':return False
+    if paid.get('status') not in ('purchase_verified','no_debit_verified'):return False
+    issues=set(r.get('domain_issues') or [])
+    later_closeout=verified_store_closeout(root,m,paid)
+    if later_closeout:
+        issues-=CLEANUP_ISSUES
+    if issues!={'当期小游戏／有限库存商店尚待核实；不重打日常关卡'}:return False
     proof=Path(paid['evidence']);step=proof.parent;plan=read_message(step.parent/'plan.json')
-    if plan.get('status')!='effect_verified' or not all(x.get('status') in ('effect_verified','verified_skip') for x in plan.get('results',[])):return False
+    if paid.get('status')!='no_debit_verified' and (plan.get('status')!='effect_verified' or not all(x.get('status') in ('effect_verified','verified_skip') for x in plan.get('results',[]))):return False
     action=read_message(step/'action.json')
+    if action.get('kind')=='infinite_material':
+        # Scripted store orders have no MAA GUI chain. Use the same-run,
+        # hash-verified quotes and shelves, not the later bookkeeping time.
+        try:
+            from event_infinite_store_v1 import payment
+            items=paid['items']
+            start=datetime.fromisoformat(m['started_at']).timestamp()
+            end=datetime.fromisoformat(m['finished_at']).timestamp()
+            return (m.get('cleanup_verified') is True and step.parent.name==run
+                    and step.name=='step-0' and paid['status']=='purchase_verified'
+                    and payment(step.parent/'plan.json',0)==paid
+                    and not action.get('pending') and action.get('orders')==items
+                    and action.get('after')==items[-1]['shelf']
+                    and all(start<=Path(item[k]).stat().st_mtime<=end
+                            for item in items for k in ('quote','shelf')))
+        except (KeyError,ValueError,OSError,TypeError,IndexError):
+            return False
     if (action.get('submitted') is not True or action.get('native_return')!='completed'
             or not action.get('native_started') or not action.get('before') or not action.get('after')):return False
     # Bookkeeping may be written later. Date the actual GUI action, not the reconciliation note.
     cutoff=datetime.fromisoformat(m['finished_at']).timestamp()
-    if (step/'action.json').stat().st_mtime<=cutoff:return True
-    # A later shop session needs its own cleanup, not the earlier full host's.
-    info=read_message(proof).get('verified_effect') or {}
-    for ref in info.get('additional_evidence',[]):
-        img=(root/ref).resolve()
-        if not img.is_relative_to((outs/'reviews').resolve()) or not img.is_file():continue
-        closed=read_message(img.parent/'receipt.json');clean=closed.get('cleanup') or {}
-        if closed.get('controller_released') is not True or clean.get('verified') is not True or clean.get('remaining')!=[]:continue
-        if any(c.get('op')=='event-store' and (c.get('result') or {}).get('before')==read_message(step/'action.json').get('before')
-               and (c.get('result') or {}).get('before') and (root/c['args'][0]).resolve()==(step.parent/'plan.json').resolve()
-               for c in closed.get('commands',[]) if c.get('args')):return True
-    return False
+    return (m.get('cleanup_verified') is True and (step/'action.json').stat().st_mtime<=cutoff) or bool(later_closeout)
 
 def finish(root,run,kind,turn,b,*,deliver=show,busy=None):
     if kind!='task_complete' or turn!=b['turn'] or not settled(root,run):return 'not_ready'
     return confirm(root,run,deliver,settled_all=True,**({'busy':busy} if busy else {}))
+
+def _same_run_answer(root,run,b,payload):
+    """Only trust a successful final result from the original local executor."""
+    from urllib.parse import unquote
+    if payload.get('error') or not payload.get('turn_id') or payload['turn_id']==b['turn']:return False
+    try:
+        if not _recipient(root,b['thread']):return False
+        if not Path(b['path']).name.endswith(b['thread']+'.jsonl'):return False
+    except (ValueError,KeyError,OSError,TypeError):return False
+    answer=payload.get('last_agent_message')
+    if not isinstance(answer,str):return False
+    # An unrelated turn, an old run name or a tool log by itself is not a receipt.
+    normalized=unquote(answer).replace('\\','/')
+    return bool(re.search(r'(?<![\w-])'+re.escape(run)+r'(?![\w-])',normalized))
+
+
+def _receipt_change(root,run):
+    """Cheap wake-up key only. Actual authorization still comes from settled()."""
+    outs=Path(root)/'outputs'
+    area=outs/'daily_event_extras'/run
+    paths=[folder(root,run)/'pending.json',outs/'run_manifests'/(run+'.json'),
+           area/'plan.json',area/'supervised_continuation.json']
+    paths.extend(area.glob('step-*/payment_resolution.json'))
+    def sig(p):
+        try:s=p.stat();return (s.st_mtime_ns,s.st_size)
+        except OSError:return None
+    return tuple(sig(p) for p in paths)
+
 
 def watch(root,run,*,deliver=show,busy=None,on_ready=None,remainder=False,segment=None):
     d=folder(root,run)
     if remainder:d=d/('store_remainder' if remainder=='store' else 'remainder')
     if segment:d=d/segment
     b=read_message(d/'turn.json');p=Path(b['path']);offset=b['offset']
+    from executor_result_notice_v1 import owner_active
+    original=folder(root,run)
     until=time.monotonic()+6*3600
+    failed=ended=False
+    resumed=None
+    active=None
+    stamp=None
+    next_check=0
+    is_busy=busy or owner_active
     while time.monotonic()<until:
+        if (original/'claimed.json').exists():return 'already_claimed'
         with p.open('rb') as f:
             stat=os.fstat(f.fileno())
             if stat.st_ino!=b['inode'] or stat.st_size<offset:return 'source_changed'
             f.seek(offset)
             if on_ready:on_ready();on_ready=None
-            for kind,turn in events(f,stat.st_size):
-                if kind=='task_started' and turn!=b['turn']:return 'turn_changed'
-                if turn==b['turn'] and kind in ('task_complete','turn_aborted'):
-                    atomic_json(d/'observed_end.json',dict(turn=turn,event=kind,at=datetime.now().astimezone().isoformat()))
+            for payload in _native_events(f,stat.st_size):
+                kind,turn=payload['type'],payload.get('turn_id')
+                if kind=='task_started':
+                    if not ended and turn!=b['turn']:return 'turn_changed'
+                    active=turn
+                    continue
+                if turn==b['turn'] and not ended:
+                    failed=bool(payload.get('error'))
+                    ended=True
+                    active=None
+                    end=dict(turn=turn,event='task_failed' if failed else kind,at=datetime.now().astimezone().isoformat())
+                    if not (d/'observed_end.json').exists():
+                        atomic_json(d/'observed_end.json',end)
+                    if kind=='turn_aborted' or (remainder and failed):return 'not_ready'
                     if remainder:
                         from receiver_store_followup_v1 import finish_notice
                         return finish_notice(root,run,b,kind,turn,deliver,busy)
-                    if kind=='task_complete':
-                        from executor_result_notice_v1 import owner_active
-                        is_busy=busy or owner_active
-                        for _ in range(15):
-                            if (d/'claimed.json').exists():return 'already_claimed'
-                            if settled(root,run) and not is_busy():break
-                            if any(k=='task_started' and other!=turn for k,other in events(f,os.fstat(f.fileno()).st_size)):
-                                return 'turn_changed'
-                            time.sleep(1)
-                        else:return 'turn_complete_but_work_or_cleanup_unsettled'
-                    return finish(root,run,kind,turn,b,deliver=deliver,busy=busy)
+                    continue
+                if ended and turn and turn==active:
+                    active=None
+                    if failed and kind=='task_complete' and _same_run_answer(root,run,b,payload):
+                        resumed=turn
+                        stamp=None
+                        atomic_json(d/'recovered_turn.json',dict(run_id=run,thread=b['thread'],
+                            original_turn=b['turn'],source_turn=turn,event=kind,
+                            completed_at=payload.get('completed_at'),original_failed=True))
             offset=f.tell()
+        if ended and (not failed or resumed) and not active:
+            # A later accounting receipt can arrive after the recovery turn.
+            # Keep the existing bounded observer, not another conversation or timer.
+            changed=_receipt_change(root,run)
+            if stamp!=changed or time.monotonic()>=next_check:
+                stamp=changed
+                next_check=time.monotonic()+30
+                if not is_busy() and settled(root,run):
+                    if p.stat().st_size!=offset: # records may have arrived while checking
+                        stamp=None
+                    else:
+                        return finish(root,run,'task_complete',b['turn'],b,deliver=deliver,busy=is_busy)
         time.sleep(3)
-    return 'expired'
+    if failed and not resumed:return 'waiting_for_same_run_recovery'
+    return 'turn_complete_but_work_or_cleanup_unsettled' if ended else 'expired'
 
 def worker(root,run,*,deliver=show,busy=None,remainder=False,segment=None):
     d=folder(root,run)
@@ -227,7 +355,12 @@ def worker(root,run,*,deliver=show,busy=None,remainder=False,segment=None):
                 session_id=session,at=datetime.now().astimezone().isoformat()))
         try:status=watch(root,run,deliver=deliver,busy=busy,on_ready=ready,remainder=remainder,segment=segment)
         except Exception as e:status='not_shown: '+str(e)
-        atomic_json(d/'turn_end_result.json',{'run_id':run,'status':status})
+        if status=='already_claimed':return status
+        result={'run_id':run,'status':status}
+        recovered=read_message(d/'recovered_turn.json')
+        if recovered.get('run_id')==run:
+            result.update(source_turn=recovered['source_turn'],original_turn=recovered['original_turn'])
+        atomic_json(d/'turn_end_result.json',result)
         return status
 
 if __name__=='__main__' and len(sys.argv)==3 and sys.argv[1] in ('--observe','--observe-remainder','--observe-store'):

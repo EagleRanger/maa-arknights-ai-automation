@@ -38,10 +38,151 @@ def upper_node(rows,stage):
     return x,y
 
 
+def _clear_navigation(rows):
+    return not any(k in str(t) for t,_,_ in rows for k in
+                   ('确认','取消','开始行动','开始突袭','购买数量','获得物资','是否','网络异常','正在连接',
+                    '理智恢复','附加条件','推荐平均等级','支付','售罄','关闭时间'))
+
+
+def _terminal(rows):
+    return any(norm(t) in ('ATTENTION','TO-DOLIST','MAINTHEME','前往上一次作战') for t,_,_ in rows)
+
+
+def _labels(rows,target,*,near=False):
+    """Reconstruct adjacent printed chunks only; never concatenate distant cards."""
+    from navigation_text_v1 import key,same_label
+    wanted=key(target)
+    if len(wanted)<2 or any(c.isdigit() for c in wanted):return []
+    words=[(key(t),x,y) for t,x,y in rows if 0<x<1920 and 0<y<1080 and key(t)]
+    hits=[(x,y) for t,x,y in words if same_label(t,wanted,contextual=near)]
+    if len(wanted)>=4:
+        for a,x,y in words:
+            if not (0<len(a)<len(wanted) and wanted.startswith(a)):continue
+            for b,u,v in words:
+                if a+b!=wanted:continue
+                if ((0<u-x<=min(320,30*len(wanted)) and abs(y-v)<=18) or
+                        (0<v-y<=65 and abs(x-u)<=65)):
+                    hits.append(((x+u)//2,(y+v)//2))
+    return sorted(set(hits))
+
+
+def terminal_card(rows,title,*,strict=False,exchange=False):
+    """A terminal event card. Closed combat is only a route for an open shop."""
+    from navigation_text_v1 import key,same_label
+    if not _terminal(rows) or not _clear_navigation(rows):return
+    names=[]
+    for t,x,y in rows:
+        raw=re.sub(r'\s+','',str(t))
+        if '活动已开放' not in raw:continue
+        name=key(re.sub(r'^.*[<《〈「『]','',raw.split('活动已开放')[0].rstrip('>》〉」』')))
+        if name:names.append((name,x,y))
+    cards=_labels(rows,title,near=True)
+    if exchange:
+        exact=_labels(rows,title)
+        if len(exact)!=1 or len(cards)!=1:return
+        x,y=exact[0]
+        ended=[(u,v) for t,u,v in rows if norm(t) in ('作战已结束','活动已结束')
+               and abs(u-x)<185 and 15<y-v<165]
+        if len(ended)==1 and any(norm(t)=='SIDESTORY' and 0<x-u<435 and abs(y-v)<210
+                                for t,u,v in rows):
+            return x,y
+        return
+    if strict and (len(cards)>1 or len(names)>1):raise AmbiguousNavigation
+    if len(names)!=1:return
+    banner,bx,by=names[0]
+    if not same_label(banner,title,contextual=True):
+        if strict and cards:raise AmbiguousNavigation
+        return
+    if len(cards)!=1:return
+    x,y=cards[0]
+    if abs(bx-x)>540 or not 25<=by-y<=440:return
+    if banner!=key(title) and not _labels(rows,title):return
+    return x,y
+
+
+def prefer_current_event(app,result,rows):
+    """Only choose a known navigation route, never infer a clear, reward or spend."""
+    if not rows or not isinstance(result,dict) or result.get('status') not in ('open','none','uncertain') or result.get('classification'):
+        return result
+    calendar=(getattr(app,'_RUN_SUMMARY',{}).get('daily_stage_tip') or {}).get('active_side_stories') or []
+    matches=[]
+    now=datetime.now().timestamp()
+    for story in calendar:
+        try:
+            start,end=(datetime.fromisoformat(story[k]) for k in ('start_utc','expire_utc'))
+            if not (start.tzinfo and end.tzinfo and start.timestamp()<=now<end.timestamp()):continue
+        except (KeyError,TypeError,ValueError):continue
+        name=story.get('name')
+        if name and terminal_card(rows,name):matches.append(name)
+    if len(matches)!=1:return result
+    name=matches[0]
+    from navigation_text_v1 import same_label
+    observed=result.get('name')
+    if observed and not same_label(observed,name,contextual=True):return result
+    if result.get('status')=='open' and observed==name:return result
+    return dict(result,status='open',name=name,source='current_calendar_and_card',
+                observed_name=observed,requires_event_map_visual_verification=True)
+
+
+class AmbiguousNavigation(Exception):pass
+
+
+def adapt_label(app,rows,event,labels,*,page):
+    """Return a navigation-only view of this frame. No historical coordinates."""
+    if (not event or not rows or not labels or
+            event.get('zero_sanity') or event.get('_discovery_status')!='ready_for_visual_navigation'):
+        return rows
+    words={norm(t) for t,_,_ in rows}
+    title=event.get('name') or ''
+    if not _clear_navigation(rows):
+        # Let the existing detail reader close a stage drawer, not a payment/decision dialog.
+        if page=='section' and not any(
+                k in t for t in words for k in ('取消','确认','获得物资','支付','购买数量','理智恢复')):
+            return rows
+        if any(_labels(rows,k,near=True) for k in labels):raise AmbiguousNavigation
+        return rows
+    if page=='terminal':
+        pt=terminal_card(rows,title,strict=True)
+        choices=[(title,pt)] if pt else []
+    else:
+        if page=='section':
+            current={norm(s['display']) for s in event.get('stages',[]) if s.get('display')}
+            if len(words&current)<2:return rows
+        elif len(_labels(rows,title))!=1 or not any(
+                _labels(rows,k) for k in _other_labels(event,labels)):
+            return rows
+        choices=[(label,pt) for label in set(labels) if len(norm(label))>=4
+                 for pt in _labels(rows,label,near=True)]
+    if len(choices)>1:
+        if hasattr(app,'_RUN_SUMMARY'):
+            app._RUN_SUMMARY.setdefault('event',{})['navigation_review']=dict(
+                page=page,event=title,labels=list(labels),reason='ambiguous_current_targets')
+        raise AmbiguousNavigation
+    if not choices:return rows
+    label,(x,y)=choices[0]
+    if norm(label) in words:return rows
+    # The ordinary consumer must still verify its destination, section or stage.
+    if not callable(getattr(app,'_maa_task_queue_running',None)) or app._maa_task_queue_running() is not False:return rows
+    summary=getattr(app,'_RUN_SUMMARY',{}).setdefault('event',{})
+    summary['navigation_reuse']=dict(event=title,page=page,label=label,point=[x,y],
+                                     scope='navigation_only')
+    return [(label,x,y),*rows]
+
+
+def _other_labels(event,labels):
+    pool=set(event.get('task_keywords') or [])
+    for group in (event.get('section_keywords') or {}).values():pool.update(group)
+    return pool-set(labels)
+
+
 def section_marker(rows,event):
-    return any(norm(label)==norm(text) and 935<=y<=1075
-               for labels in (event.get('section_keywords') or {}).values()
-               for label in labels if label for text,x,y in rows)
+    known={norm(label) for labels in (event.get('section_keywords') or {}).values()
+           for label in labels if label}
+    hits=[(norm(t),x,y) for t,x,y in rows if norm(t) in known]
+    # Old single-tab evidence or two current tabs on one shifted navigation strip.
+    return any(935<=y<=1075 for _,_,y in hits) or any(
+        t!=u and min(y,v)>540 and abs(y-v)<=40 and abs(x-z)>=70
+        for t,x,y in hits for u,z,v in hits)
 
 
 def nodes(rows,codes):
@@ -166,7 +307,8 @@ def remaining_progress(app,event):
         targets=[(s,'normal') for s in event['replay_stages']]+[(s,'challenge') for s in event.get('required_challenge_replays',[])]
         def done(s,m):
             row=rows.get(s if m=='normal' else s+':challenge')
-            return isinstance(row,dict) and row.get('status')=='completed' and type(row.get('actual_runs')) is int and row['actual_runs']>0
+            from fight_outcome_v1 import replay_complete
+            return replay_complete(row)
         return [(s,m) for s,m in targets if not done(s,m)]
     if not event.get('stages') or event.get('zero_sanity') or not state.get('stages'):return None
     # Use the same actual stages (including tutorials), modes and evidence rules
@@ -239,6 +381,10 @@ def boundary(app):
             tag=Path(path).name
             if selecting:
                 if any(tag.startswith(f'event_section_{p}{stage}_') for p in ('','map_','verify_')):
+                    if not tag.startswith('event_section_verify_'):
+                        section_key=app._event_stage_section_key(stage) if hasattr(app,'_event_stage_section_key') else None
+                        labels=(event.get('section_keywords') or {}).get(section_key,[])
+                        if labels:rows=adapt_label(app,rows,event,labels,page='section')
                     last[:]=[(path,rows)]
                 else:last.clear()
                 return rows
@@ -272,7 +418,8 @@ def boundary(app):
                             def input_(*args,_fn=fn,**kw):
                                 last.clear();return _fn(*args,**kw)
                             flow.enter_context(patch.object(app,name,input_))
-                    ok=select(*a,**k)
+                    try:ok=select(*a,**k)
+                    except AmbiguousNavigation:return False
             finally:selecting=False
             if ok is True and last:
                 path,rows=last[-1]
@@ -295,15 +442,38 @@ def boundary(app):
             app.log(f'[活动地图] {stage} 三次复读同一完整分区仍不唯一，不再原地滑动','WARN')
             return path,rows,None
     with ExitStack() as stack:
+        goto=getattr(app,'goto_event_map',None)
+        if callable(goto):
+            def enter(event=None):
+                ev=event or app.get_active_event()
+                if not ev or ev.get('_discovery_status')!='ready_for_visual_navigation':
+                    return goto(event)
+                read=app.ocr
+                def navigation(path,*a,**kw):
+                    rows=read(path,*a,**kw)
+                    tag=Path(path).name if path else ''
+                    if tag.startswith('event_entry_'):
+                        return adapt_label(app,rows,ev,[ev['name']],page='terminal')
+                    if tag.startswith('event_lobby_'):
+                        return adapt_label(app,rows,ev,ev.get('combat_keywords',[]),page='chapter')
+                    return rows
+                with patch.object(app,'ocr',navigation):
+                    try:return goto(ev)
+                    except AmbiguousNavigation:return False
+            stack.enter_context(patch.object(app,'goto_event_map',enter))
         claim=getattr(app,'claim_event_task_rewards',None)
         if callable(claim):
             def rewards(event):
                 read=app.ocr
                 def reviewed(path,*args,**kwargs):
                     rows=read(path,*args,**kwargs)
-                    return reread_task_entry(app,event,path,rows)
+                    rows=reread_task_entry(app,event,path,rows)
+                    if path and Path(path).name.startswith('event_task_lobby'):
+                        return adapt_label(app,rows,event,event.get('task_keywords',[]),page='tasks')
+                    return rows
                 with patch.object(app,'ocr',reviewed):
-                    return claim(event)
+                    try:return claim(event)
+                    except AmbiguousNavigation:return False
             stack.enter_context(patch.object(app,'claim_event_task_rewards',rewards))
         position=getattr(app,'_event_stage_position',None)
         if callable(position):
@@ -329,7 +499,18 @@ def boundary(app):
         if callable(detect):
             def detected():
                 from event_sections_v1 import bind_notice
-                result=detect()
+                read=getattr(app,'ocr',None)
+                frames=[]
+                def capture(path,*a,**kw):
+                    rows=read(path,*a,**kw)
+                    if path and Path(path).name.startswith('terminal_limited_event'):
+                        frames[:]=[rows]
+                    return rows
+                if callable(read):
+                    with patch.object(app,'ocr',capture):result=detect()
+                else:result=detect()
+                if frames:
+                    result=prefer_current_event(app,result,frames[0])
                 current=[e for e in app.ACTIVE_EVENTS if e.get('phase_plan')]
                 return bind_notice(result,current)
             stack.enter_context(patch.object(app,'detect_terminal_limited_event',detected))

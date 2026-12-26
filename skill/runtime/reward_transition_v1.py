@@ -7,8 +7,18 @@ import re
 
 def outfit_layer(items, text):
     compact = re.sub(r'\s+', '', str(text)).upper()
-    if any(word in compact for word in ('购买', '至纯源石', '时装商店', '服饰商店')):
+    if any(word in compact for word in ('购买', '至纯源石', '商店', '时装回廊', '支付', '兑换',
+                                        '衣橱', '试穿', '是否', '请选择', '确认穿戴')):
         return None
+    # After a free claim the brand name itself may be new, animated or OCR noise.
+    # Use the final outfit layout, never the operator, collection or a guessed Skip.
+    rows = [(''.join(str(t).split()).upper(), x, y) for t,x,y in items]
+    wear = [(x,y) for t,x,y in rows if t == '穿戴']
+    if (len(wear) == 1 and 1500 < wear[0][0] < 1920 and 800 < wear[0][1] < 1050
+            and any(t == 'BRAND' and x < 620 and 120 < y < 620 for t,x,y in rows)
+            and any(t == 'FLOT' and 700 < x < 1600 and 260 < y < 780 for t,x,y in rows)
+            and not any(t in ('SKIP','SKIP>','跳过') for t,x,y in rows)):
+        return dict(kind='outfit_ready', position=None)  # dismiss only; never wear
     brand = any(word in compact for word in ('CORALCOAST', 'VITAFIELD', 'MARTHE'))
     reveal = 'FLOT' in compact or 'BRANDNEWOUTFIT' in compact
     if not (brand and reveal):
