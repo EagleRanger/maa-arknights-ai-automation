@@ -1,8 +1,10 @@
 """Local 333: budget the whole shift, then bind ONE MAA Custom acceleration."""
 from contextlib import contextmanager,ExitStack
+from copy import deepcopy
 from pathlib import Path
 from math import ceil, floor
 import json
+import re
 from unittest.mock import patch
 
 import base_333_inventory_forecast_v1 as recipe
@@ -15,6 +17,76 @@ SHIFT_HOURS = 24
 SPEED_BUDGET = 2
 GOLD_BUFFER = 20
 SHARD_ID = '3141'
+# A few drones can be natural recovery while a long Infrast task returns.
+# Do not retarget a second station from that ambiguous tail.
+CONTINUATION_MIN_REMAINING = 5
+
+_PRODUCT_NAMES={'Money':'LMD','LMD':'LMD','PureGold':'Pure Gold','Pure Gold':'Pure Gold',
+                'OriginStone':'Originium Shard','Originium Shard':'Originium Shard',
+                'CombatRecord':'Battle Record','MiddleBattleRecord':'Battle Record',
+                'Battle Record':'Battle Record'}
+_SPEED=re.compile(r'\boptimal efficient\s+([0-9]+(?:\.[0-9]+)?)\s*,')
+
+
+def effective_speed_observations(log_text, expected_products):
+    """Extract only MAA's task-bound selected-efficiency readbacks.
+
+    The callback supplies the room identity/product; MAA's following
+    ``optimal efficient`` line supplies the operator combination it actually
+    selected.  Neither value implies a room buffer or pending order, so this
+    function deliberately returns an incomplete measurement when those other
+    values are absent instead of manufacturing a forecast input.
+    """
+    expected=expected_products if isinstance(expected_products,dict) else {}
+    required={str(key):value for key,value in expected.items()}
+    rows=[];current=None
+    for line in str(log_text or '').splitlines():
+        marker='Assistant::append_callback | SubTaskExtraInfo '
+        if marker in line:
+            try:event=json.loads(line.split(marker,1)[1])
+            except (ValueError,IndexError):event={}
+            details=event.get('details') or {}
+            if event.get('what')=='ProductOfFacility':
+                # Office/training/recycle callbacks delimit the preceding room
+                # too; otherwise their later efficiency line could be charged
+                # to the final trading station.
+                if current is not None:rows.append(current)
+                current=(dict(room=f"{details['facility']}:{details.get('index')}",
+                              product=_PRODUCT_NAMES.get(details.get('product')),speed=None)
+                         if details.get('facility') in ('Mfg','Trade') else None)
+                continue
+        if current is not None:
+            found=_SPEED.search(line)
+            if found and current['speed'] is None:
+                value=float(found.group(1))
+                # ``optimal efficient`` is a percent bonus.  It is useful only
+                # as a readback of this batch, never as a nominal roster rate.
+                if 0 < value <= 1000:current['speed']=value
+    if current is not None:rows.append(current)
+    result={};errors=[]
+    for row in rows:
+        room=row['room']
+        if room not in required or row['product']!=required[room] or row['speed'] is None:
+            continue
+        if room in result:
+            errors.append('duplicate_room:'+room);continue
+        result[room]=dict(effective_speed_percent=row['speed'],
+                          effective_speed_multiplier=1+row['speed']/100,
+                          evidence='maa_optimal_efficiency_after_product_callback')
+    missing=sorted(set(required)-set(result))
+    return dict(status='effective_speed_verified' if not missing and not errors else 'partial',
+                rooms=result,missing=missing,errors=errors,
+                capacity_verified=False,pending_orders_verified=False,
+                reason=('room_capacity_and_pending_orders_not_in_maa_callback'
+                        if result else 'no_complete_task_bound_speed_readback'))
+
+
+def record_effective_speeds(app, log_text):
+    """Attach post-Infrast evidence to this run summary without changing it."""
+    summary=app._RUN_SUMMARY.setdefault('base_333',{})
+    row=effective_speed_observations(log_text,summary.get('expected_products'))
+    summary['room_effective_speed_observations']=row
+    return row
 
 
 def budget(decision, *, hours=SHIFT_HOURS):
@@ -22,6 +94,14 @@ def budget(decision, *, hours=SHIFT_HOURS):
         return decision
     if not 0 < hours <= SHIFT_HOURS:
         raise ValueError('invalid production horizon')
+    cycle=decision.get('cycle_balance') or {}
+    # A fully matched cycle projection has already selected the production
+    # layout.  Re-applying the nominal envelope here used to overwrite that
+    # measured selection before it reached the single-plan config.
+    if (cycle.get('basis')=='measured_cycle_projection'
+            or isinstance(cycle.get('selected_budget'),dict)):
+        decision['reason']+='；保留同批次实测周期排班，不用名义配方覆盖。'
+        return decision
     # Only free Depot stock. Never count prepaid jobs or hoped-for rock drops.
     jobs = ceil(hours * SPEED_BUDGET / recipe.SHARD_HOURS)
     free = min(decision['rock'] // 2, decision['lmd'] // 1600)
@@ -59,29 +139,103 @@ def allocate(payload, decision):
     gold = max(0, decision['pure_gold'] - pending)
     shards = decision.get('available_shards')
     jade = any(p=='Orundum' for p in plan_products(plan,'trading'))
-    if gold >= 2:
-        room, product, reason = 'trading', 'LMD', 'sell_gold_first'
-    elif jade and type(shards) is int and shards >= 2:
-        room, product, reason = 'trading', 'Orundum', 'shards_available'
-    elif jade and (type(shards) is not int or shards < 0):
-        # Missing is not zero. Let MAA inspect the order, never guess a shortage.
-        room, product, reason = 'trading', 'Orundum', 'check_trade_shard_stock_unknown'
+    # Trading remains first.  Walk the actual configured stations in order so
+    # an unavailable gold order falls through to a shard order before touching
+    # manufacture.  Unknown shard evidence is not a shortage and cannot cause
+    # a speculative manufacturing acceleration.
+    trade_rows=[((kind,index),product) for (kind,index),product in products.items()
+                if kind=='Trade' and not plan['rooms']['trading'][index].get('skip')]
+    target=None
+    trade_unknown=False
+    for (_,index),product in trade_rows:
+        if product=='LMD' and gold>=2:
+            target=('trading',product,'sell_gold_first',index);break
+        if product=='Orundum':
+            if type(shards) is int and shards>=2:
+                target=('trading',product,'shards_available',index);break
+            if type(shards) is not int or shards<0:trade_unknown=True
+    if target:
+        room,product,reason,preferred_index=target
+    elif trade_unknown:
+        plan['drones']['enable']=False
+        return dict(enabled=False,reason='trade_input_unverified')
     else:
         room, product, reason = 'manufacture', 'Pure Gold', 'insufficient_goods'
+        preferred_index=None
         if product not in plan_products(plan,room):
             product = 'Originium Shard' if jade else 'Battle Record'
     kind = 'Trade' if room=='trading' else 'Mfg'
-    index = next((i for (k,i),p in products.items() if k==kind and p==product
+    index = preferred_index if room=='trading' else next((i for (k,i),p in products.items() if k==kind and p==product
                   and not plan['rooms'][room][i].get('skip')),None)
     if index is None:
         plan['drones']['enable']=False
         return dict(enabled=False,reason='target_not_available')
     plan['drones']=dict(enable=True,room=room,index=index+1,order='post')
-    return dict(enabled=True,room=room,index=index+1,product=product,reason=reason)
+    return dict(enabled=True,room=room,index=index+1,product=product,reason=reason,
+                input_basis='depot_stock_and_configured_products',head_order_verified=False)
 
 
 def plan_products(plan,room):
     return [r['product'] for r in plan['rooms'][room]]
+
+
+def next_trade_continuation(payload, decision, usage):
+    """Report where a residual could be checked, not a second queue proposal.
+
+    Depot stock was sampled before the first trade. That order may have used
+    the stock; old orders can require a different item from the configured
+    product. Only a fresh head order and inventory could establish eligibility,
+    not a calculation over the earlier plan. Do not prepare or submit anything.
+    """
+    result = dict(status='not_prepared', execution='not_started', next_target=None,
+                  remaining=usage.get('remaining') if isinstance(usage,dict) else None)
+    if not isinstance(payload,dict) or not isinstance(decision,dict) or not isinstance(usage,dict):
+        result['reason']='continuation_inputs_unverified'
+        return result
+    if usage.get('usage_verified') is not True:
+        result['reason']='first_station_usage_unverified'
+        return result
+    if usage.get('confirmed_room') != 'trading':
+        result['reason']='first_station_wrong_or_unverified'
+        return result
+    remaining=usage.get('remaining')
+    if type(remaining) is not int or remaining < CONTINUATION_MIN_REMAINING:
+        result.update(reason='remaining_not_actionable_or_natural_recovery_possible',remaining=remaining)
+        return result
+    if decision.get('status') != 'selected':
+        result['reason']='inventory_decision_not_current'
+        return result
+    plans=payload.get('plans') or []
+    if len(plans)!=1:
+        result['reason']='selected_plan_unverified'
+        return result
+    plan=plans[0]
+    rooms=plan.get('rooms') or {}
+    trading=rooms.get('trading') or []
+    planned=usage.get('planned_target') or {}
+    current=planned.get('index')
+    configured=(plan.get('drones') or {})
+    if (planned.get('room')!='trading' or type(current) is not int
+            or not 1 <= current <= len(trading)
+            or configured.get('enable') is not True
+            or configured.get('room')!='trading' or configured.get('index')!=current):
+        result['reason']='first_station_configuration_unverified'
+        return result
+    candidates=[]
+    for index in range(current+1,len(trading)+1):
+        room=trading[index-1]
+        if (isinstance(room,dict) and room.get('skip') is not True
+                and room.get('product') in ('LMD','Orundum')):
+            candidates.append(index)
+    if candidates:
+        result.update(status='needs_readback',reason='post_acceleration_stock_and_head_order_unverified',
+                      candidate_station_indices=candidates,room_effect_unverified=True,
+                      requires='same_controller_idle_boundary_and_current_inventory_and_head_order',
+                      safeguards=['no_new_maa_queue','no_maa_reload','no_staff_rotation',
+                                  'no_reuse_of_first_station'])
+    else:
+        result['reason']='no_later_eligible_trade_station'
+    return result
 
 
 def confirmed_room(text):
@@ -111,6 +265,7 @@ def boundary(app):
     verify,lines=rooms.NORMAL_VERIFY,summary.ORIGINAL_LINES
     selected=base._selected_config
     roi=ExitStack()
+    state={}
 
     def choose(tip):
         row=select(tip)
@@ -125,6 +280,10 @@ def boundary(app):
         if target['enabled']:
             result['activity_room_drone_policy']='trade_first_with_verified_shortage_fallback'
         decision['reason']+='；无人机：'+target['reason']
+        # Keep the exact selected payload only for post-queue policy
+        # evaluation.  Calling _selected_config again would write the MAA
+        # config after the queue has completed.
+        state['selected_payload']=deepcopy(result)
         return result
 
     def config(runtime,decision):
@@ -149,12 +308,22 @@ def boundary(app):
     def usage(before,after,text):
         roi.close()
         row=verify(before,after,text)
-        requested=(app._RUN_SUMMARY.get('base_333',{}).get('decision') or {}).get('drone_plan')
+        record_effective_speeds(app,text)
+        decision=(app._RUN_SUMMARY.get('base_333',{}).get('decision') or {})
+        requested=decision.get('drone_plan')
         if not requested:return row
         actual=confirmed_room(text)
         row.update(planned_target=requested,confirmed_room=actual)
         if row['usage_verified'] and (not actual or actual!=requested.get('room')):
             row.update(status='station_unverified',usage_verified=False,used_up_verified=False)
+        # Remaining balance is a diagnostic, never authority to configure
+        # or restart MAA merely to consume it.
+        try:
+            payload=state.get('selected_payload')
+            row['continuation']=next_trade_continuation(payload,decision,row)
+        except Exception as exc:
+            row['continuation']=dict(status='not_prepared',execution='not_started',
+                                     reason='continuation_preparation_failed:'+str(exc)[:160])
         app._RUN_SUMMARY.setdefault('base_333_policy',{})['drones']=requested
         return row
 

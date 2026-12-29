@@ -1,5 +1,5 @@
 """Read-only OCR recovery; known actions and original-owner AI handoff remain."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from unittest.mock import patch
 from ark_modules import vision
 
@@ -12,6 +12,8 @@ def navigation_home(items):
     hits=set();terminal=False
     for t,x,y in items:
         label=str(t).replace(' ','').replace('編隊','编队').replace('終端','终端')
+        if label in ('首页','首頁') and 40<=x<=280 and 250<=y<=500:
+            return False  # A shortcut overlay can expose the home controls behind it.
         if 450<x<1500 and 150<y<920 and any(k in label for k in (
                 '确认退出','确定退出','离开罗德岛','确认升级','获得物资','配给',
                 '签到','许愿墙','活动公告','系统公告','确定','取消')):
@@ -80,8 +82,36 @@ def tolerant_read(self,tag):
     return frame,tuple(paths)
 
 
+def _state_home_rows(app,read_state):
+    """Observe the current state read, not a previous page or an extra capture."""
+    scope=getattr(app,'_frame_pipeline',None)
+    generation=getattr(scope,'generation',None)
+    if generation is None:return read_state(),()
+    shot,ocr=app.shot,app.ocr
+    path,rows,captures=None,(),0
+    def capture(*a,**kw):
+        nonlocal path,rows,captures
+        captures+=1
+        path,rows=None,()
+        value=shot(*a,**kw)
+        if captures==1 and (a[0] if a else kw.get('name'))=='state':path=value
+        return value
+    def locate(source,*a,**kw):
+        nonlocal rows
+        result=ocr(source,*a,**kw)
+        if path and source==path and not a and not kw and isinstance(result,(list,tuple)):
+            rows=tuple(result)
+        return result
+    with patch.object(app,'shot',capture),patch.object(app,'ocr',locate):
+        state=read_state()
+    if getattr(app,'_frame_pipeline',None) is not scope or scope.generation!=generation:
+        return state,()
+    return state,rows
+
+
 @contextmanager
 def boundary(app):
+    import navigation_routes_v1 as routes
     original_state=app.get_state;original_home=app.goto_main_menu
     original_recover=app._wait_unknown_navigation_page
     original_classify=vision.classify_existing
@@ -100,9 +130,15 @@ def boundary(app):
             if attempt<2:app.wait(.5)
         return value
     def home():
-        current=original_state()
+        current,rows=_state_home_rows(app,original_state)
         if current not in ('unknown','main_menu','terminal_list'):
             return original_home()
+        if current=='main_menu' and navigation_home(rows):
+            metrics=app._RUN_SUMMARY.setdefault('home_state_frame_reuse',{})
+            metrics['navigation_checks_saved']=metrics.get('navigation_checks_saved',0)+1
+            return True
+        if current=='terminal_list' and routes.enabled(app,'terminal_home') and routes.terminal_overview(rows):
+            return routes.home_from_terminal(app,original_home,original_state,_state_home_rows,navigation_home)
         p=app.shot('navigation_home_shape')
         if navigation_home(app.ocr(p)):return True
         return original_home()
@@ -122,7 +158,10 @@ def boundary(app):
             return dict(ok=ready,read_only=True,state='main_menu' if ready else 'unknown',evidence=[str(p)])
         wait('navigation_ocr_unverified_preserve_scene',verify)
         return verify()['ok']
-    with patch.object(app,'get_state',state),patch.object(app,'goto_main_menu',home), \
+    target=getattr(app,'goto_terminal_main',None)
+    terminal=(patch.object(app,'goto_terminal_main',lambda:routes.go_terminal(app,target,original_state,_state_home_rows,navigation_home))
+              if callable(target) else nullcontext())
+    with terminal,patch.object(app,'get_state',state),patch.object(app,'goto_main_menu',home), \
          patch.object(app,'_wait_unknown_navigation_page',recover), \
          patch.object(vision.Vision,'read',tolerant_read), \
          patch.object(vision,'classify_existing',classify):

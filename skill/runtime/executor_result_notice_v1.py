@@ -184,21 +184,83 @@ def verified_store_closeout(root,manifest,store):
         return None
     return None
 
+def verified_cleanup_only(root,manifest,report,store):
+    """Join an executor's post-run cleanup, never infer business from process exit."""
+    if manifest.get('cleanup_verified') is not False or manifest.get('status')!='partial_or_blocked':
+        return None
+    run=manifest.get('run_id')
+    try:
+        where=folder(root,run).parent
+        proof=where/'cleanup_followup.json'
+        if not proof.is_file() or proof.resolve()!=proof:return None
+        c=read_message(proof)
+        issues=set(report.get('domain_issues') or ())
+        original=set(manifest.get('report_domain_issues') or ())
+        if (not issues or not issues<=CLEANUP_ISSUES or not issues<=original
+                or original-CLEANUP_ISSUES-{'整体流程尚未确认完成'}
+                or report.get('final_daily_chains_ok') is not True
+                or any(r.get(k) for r in (manifest,report) for k in (
+                    'error','has_error','remaining','unfinished_steps','decision_requests','process_check_error'))
+                or store and store.get('status') not in ('purchase_verified','no_debit_verified')):
+            return None
+        summary=manifest['run_summary']
+        vector=summary['daily_execution_vector']
+        if (vector!=report['daily_execution_vector'] or vector.get('run_id')!=run
+                or vector.get('sealed') is not True or not vector.get('steps')
+                or any(x.get('status') not in ('completed','verified_skip','not_selected')
+                       for x in vector['steps'].values())
+                or (summary.get('page_attention') or {}).get('needs_attention')
+                or manifest['execution_accounting'].get('issues')):return None
+        axis=read_message(where/'task_axis.json')
+        if (axis.get('run_id')!=run or axis.get('closed') is not True or axis.get('current')
+                or axis.get('pending')):return None
+        if (c.get('run_id')!=run or c.get('scope')!='post_run_manual_cleanup_verification'
+                or c.get('status')!='cleanup_verified_after_main_script_released'
+                or c.get('main_manifest_status')!=manifest['status'] or c.get('main_manifest_unchanged') is not True):
+            return None
+        evidence=c['followup_evidence']
+        engine,vm,window=evidence['maa'],evidence['mumu'],evidence['log_window']
+        initial=c['observed_initial_cleanup_issue']
+        original_flags=report['processes_remaining']
+        if (set(initial['processes_still_visible_to_main_hook'])!={k for k,v in original_flags.items() if v is True}
+                or set(original_flags)-{'MAA','MuMu主窗口','MuMu设备','实时日志窗'}
+                or evidence.get('shared_services_preserved') is not True
+                or set(evidence['remaining_processes'])-{'MuMuRemoteService','MuMuNxService'}):return None
+        at=datetime.fromisoformat
+        if not (at(manifest['started_at'])<=at(engine['gui_log_shutdown_called'])<=at(initial['at'])
+                <=at(manifest['finished_at'])<=at(c['recorded_at'])
+                and at(engine['gui_log_shutdown_called'])<=at(engine['gui_log_exited'])<=at(c['recorded_at'])):
+            return None
+        identity=summary['extra_task_awards'][-1]['identity']
+        if (engine['pid']!=identity[0] or type(engine['pid']) is not int or engine['pid']<=0
+                or identity[1]!='Award' or engine['process_check']!='MAA_EXITED'
+                or window.get('remaining') is not False
+                or type(window['pid']) is not int or window['pid']<=0
+                or window.get('close_main_window_requested') is not True
+                or any(vm['info_v_all_after'].get(k) is not False for k in ('is_process_started','is_android_started'))
+                or any(type(vm[k]) is not int or vm[k]!=0 for k in ('control_shutdown_rc','main_close_rc'))):
+            return None
+        return proof
+    except (KeyError,ValueError,IndexError,TypeError,OSError,AttributeError):
+        return None
+
+
 def blocking_reasons(root,run,*,busy=owner_active):
     """Current evidence, not a guess from the last observer's exit status."""
     root=Path(root);path=folder(root,run);outs=root/'outputs'
     pending=read_message(path/'pending.json')
     manifest=read_message(outs/'run_manifests'/(run+'.json'))
-    from event_store_review_v1 import store_feedback
-    store=store_feedback(outs,run) or {}
+    from event_store_review_v1 import daily_store_feedback
     report=pending.get('report') or {}
+    store=daily_store_feedback(outs,run,reports=(manifest,report)) or {}
     blocked=[]
     if not pending or pending.get('run_id')!=run:
         blocked.append('同轮结果尚未写入')
     if (manifest.get('run_id')!=run or not manifest.get('finished_at')
             or manifest.get('status')=='running'):
         blocked.append('原日常未收尾')
-    elif manifest.get('cleanup_verified') is not True and not verified_store_closeout(root,manifest,store):
+    elif (manifest.get('cleanup_verified') is not True and not verified_store_closeout(root,manifest,store)
+          and not verified_cleanup_only(root,manifest,report,store)):
         blocked.append('原轮程序清理未正式核验')
     if busy():
         blocked.append('设备控制器仍在工作或锁状态未知')
@@ -206,7 +268,7 @@ def blocking_reasons(root,run,*,busy=owner_active):
         blocked.append('还有未结清的执行项或决策')
     if store.get('event'):
         if store.get('status')=='prior_payment_verified_current_store_pending':
-            blocked.append('原付款已结清，本轮星光集市尚未办理')
+            blocked.append('原付款已结清，本轮活动商店尚未办理')
         elif store.get('action')=='readback_only':
             blocked.append('活动商店付款尚待对账')
         else:
@@ -238,25 +300,35 @@ def confirm(root,run,show,*,busy=owner_active,settled_all=False):
     manifest=read_message(root/'outputs/run_manifests'/(run+'.json'))
     if (manifest.get('run_id')!=run or not manifest.get('finished_at')
             or manifest.get('status')=='running'):raise ValueError('原日常或清理尚未结束')
-    from event_store_review_v1 import store_feedback
-    store=store_feedback(Path(root)/'outputs',run)
+    from event_store_review_v1 import daily_store_feedback
+    store=daily_store_feedback(Path(root)/'outputs',run,reports=(manifest,pending.get('report')))
     if store and store.get('event'):raise ValueError('商店待执行或待对账，不弹结果')
     closeout=verified_store_closeout(root,manifest,store) if manifest.get('cleanup_verified') is not True else None
+    if not closeout and settled_all:
+        closeout=verified_cleanup_only(root,manifest,pending['report'],store)
     if manifest.get('cleanup_verified') is not True and not (settled_all and closeout):
         raise ValueError('原日常或清理尚未结束')
     title,msg,state=pending['rendered'];report=dict(pending['report'])
-    if store and store.get('status') in ('purchase_verified','no_debit_verified'):
-        msg='\n'.join(l for l in msg.splitlines() if not l.startswith('活动商店（本次报告时）'))
-        msg+='\n'+store['summary']
+    from daily_farm_closeout_v1 import followup
+    extra=followup(root,run) if settled_all and report.get('workflow_completed') is not True else None
+    paid=store and store.get('status') in ('purchase_verified','no_debit_verified')
+    if paid or extra or closeout:
+        if paid:
+            msg='\n'.join(l for l in msg.splitlines() if not l.startswith('活动商店（本次报告时）'))
+            msg+='\n'+store['summary']
         if settled_all and report.get('workflow_completed') is not True:
             fresh='明日方舟：今日日常已完成'
             msg=msg.replace(title,fresh).replace('待处理：还有任务未完成，详情见同日完整报告','待处理：无已知未完成项')
             title,state=fresh,'verified'
+            if extra:
+                msg='\n'.join(l for l in msg.splitlines() if not (l.startswith('待处理：') and '理智' in l))
+                msg+=f"\n同单补刷：{extra['stage']} ×{extra['actual_runs']}，消耗 {extra['spent']} 理智，补刷后剩余 {extra['balance']}。"
+                report.update(verified_supplement=extra,final_stamina=extra['balance'])
             report.update(workflow_completed=True,all_tasks_completed=True,domain_issues=[],overall_status='completed')
             if closeout:
                 msg='\n'.join(l for l in msg.splitlines() if l not in CLEANUP_TEXT)
                 msg+='\n游戏、MAA 和模拟器已核实关闭。'
-                report.update(all_cleaned=True,cleanup_verified=True,process_remaining={})
+                report.update(all_cleaned=True,cleanup_verified=True,process_remaining={},processes_remaining={})
     # Atomic claim before a visible side effect. A lost response cannot launch a second window.
     try:
         with (path/'claimed.json').open('x',encoding='utf8') as f:json.dump(dict(run_id=run,at=datetime.now().isoformat()),f)

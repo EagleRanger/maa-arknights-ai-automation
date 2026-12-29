@@ -95,7 +95,8 @@ GOALS = (
                 ('planned','接收包通用绿票、黄票自动购买未接入'))),
     Goal('mainline', '推进用户指定的主线目标关卡',
          {'stage': '', 'layer': 'normal', 'max_attempts': 5},
-         '当前公开核验适配第1至9章点名普通单关；范围由AI逐关调用，不自动重扫旧主线。高章难度切换尚未接入，不用默认层次替代'),
+         '第1至9章点名普通单关。若只检查高章地图，用 inspect_stages 指定同章可见关号，按标准→磨难核对详情后恢复原环境，不开战。',
+         parts=(('verified','第1至9章普通单关'),('testing','第10至14章均已实测代表节点切换，仅核对同章可见节点，不含高章战斗'))),
 )
 BY_GOAL = {g.id: g for g in GOALS}
 BY_GOAL['module-queue']=BY_GOAL['module']  # accepted for old callers, not advertised
@@ -132,6 +133,8 @@ def describe(goal=None):
             row.update(command=None,callable=False,next=guide)
             row.pop('internal_steps')
             if row['id'] in ('activity-store','blackflow'):row['backend']='maa_gui'
+        if row['id'] in ('stronghold','stronghold-badges'):
+            row.update(locate='python ark.py locate '+row['id'],scope='只定位已打开的空闲 MAA，未提交战斗或兑换')
         if row['id'] == 'stronghold-badges':
             row.update(command=None, callable=False, backend='maa_gui', next='MAA.exe → 小工具 → 牛杂 → 卫戍协议 → 刷角标（完整通关）')
         if row['id'] == 'daily':
@@ -181,6 +184,8 @@ def compile_goal(goal, inputs):
         if set(value)!={'operator','prepare'} or value.get('prepare') is not True or not isinstance(value.get('operator'),str) or not value['operator'].strip():
             raise ValueError('点名补悖论门槛须同时指定 --operator 干员 --prepare；不与 --all 混用')
         return 'operator.paradox.prepare',value
+    if goal=='mainline' and 'inspect_stages' in value:
+        return 'mainline.inspect',value
     if goal in direct:
         return direct[goal], value
     if goal == 'event':

@@ -107,6 +107,14 @@ def probe(*,installed,profile,data,daily):
             assert app._DAILY_EXISTING_SANITY_ONLY is True
             assert app._consume_confirmed_red_expiring_potion() is False
             assert app.validate_project_contract()[0] is True
+            # Exercise the assembled OCR consumer, including its legacy wrappers.
+            # A blank result is not a durable negative, even for the same path.
+            marker=ROOT/'config/receiver_profile.json'
+            box=[[0,0],[12,0],[12,10],[0,10]]
+            with patch.object(app,'_ocr_engine',side_effect=[([],0),([[box,'ready',.99]],0)]) as model:
+                assert not app.ocr(marker)
+                assert app.ocr(marker)[0][0]=='ready' and model.call_count==2
+            assert app._RUN_SUMMARY['execution_timing']['operations']['ocr']['calls']>=2
             event=dict(name='sample',kind='rerun',start='sample-start',replay_stages=['AB-7'])
             ledger={'events':{'sample':{'task_replay':dict(event_start='sample-start',
                     stages={'AB-7':dict(status='completed',actual_runs=1)})}}}

@@ -171,3 +171,18 @@ def test_stage_table_only_hot_update_and_damaged_private_cache(machine):
     assert works.prepare(root,src)==v2
     (v2/sub).write_text('{"v":3}')
     with pytest.raises(ValueError,match='隔离任务资源'):works.prepare(root,src)
+
+
+def test_direct_navigation_updates_adb_but_never_writes_gui(tmp_path,monkeypatch):
+    import arknights_daily_runtime_v12 as app
+    import maa_connection_v1 as connection
+    connect,write,log=Mock(),Mock(),Mock()
+    for k,v in dict(DEVICE='127.0.0.1:16384',MAA_CONFIG=str(tmp_path),log=log,
+                    _resolve_mumu_vm_index=lambda **_:0,_atomic_write_json=write,
+                    subprocess=Obj(run=connect),_run_mumu=lambda *a,**kw:Obj(returncode=0,stdout='{"adb_port":16384}')).items():
+        monkeypatch.setattr(app,k,v)
+    monkeypatch.setattr(connection,'context',lambda:{'route':'installed'})
+    assert app.detect_mumu_adb_port()
+    connect.assert_called_once()
+    write.assert_not_called()
+    assert 'WARN' not in str(log.call_args_list)

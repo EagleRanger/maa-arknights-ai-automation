@@ -193,6 +193,18 @@ def test_single_task_not_intercepted_by_daily():
         assert app.mode_event(stage_code='AB-2',times=1)
         assert calls==[('farm','AB-2',1)]
 
+
+@pytest.mark.parametrize('first',[True,False])
+def test_old_group_hint_cannot_replay_finished_or_merge_ordinary_and_ex(first):
+    e=season()
+    e['native_group']=dict(stage='SSReopen-AB',targets=['AB-2','AB-EX-4'])
+    missing=['AB-EX-4','AB-EX-5','AB-EX-5突袭模式']
+    if first:missing.insert(0,'AB-2')
+    with scene(e,visit(board(missing))+visit(board()),season_id='old') as calls:
+        assert run(e)==(True,True)
+        assert calls==['claim',*[('proxy',[s]) for s in missing[:-1]],
+                       ('AB-EX-5','challenge'),'claim',('farm','AB-2',99)]
+
 @pytest.mark.parametrize('status,go',[('not_cleared',True),('unknown',False),('no_runs',False)])
 def test_fresh_loss_requires_board_and_exact_receipt(status,go):
     e=season()

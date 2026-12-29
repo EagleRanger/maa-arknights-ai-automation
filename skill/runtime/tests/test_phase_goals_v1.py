@@ -40,7 +40,7 @@ def visit(e,missing=(),owned=3,details=None):
 
 
 @contextmanager
-def scenario(root,e,frames,uid='12345678',known=(),outcome=True):
+def scenario(root,e,frames,uid='12345678',known=(),outcome=True,replay_writer=None):
     actions=[]
     shots={}
     seq=iter(frames)
@@ -69,7 +69,8 @@ def scenario(root,e,frames,uid='12345678',known=(),outcome=True):
             shot=shot,ocr=lambda p:shots[p],tap=Mock(),wait=Mock(),back=Mock(),swipe=Mock(),
             _event_page_attention=Mock(),_maa_task_queue_running=lambda:False,verify_event_navigation_ready=lambda ev:True,
             goto_main_menu=lambda:True,write_status=Mock(),reload_maa_after_config_switch=Mock(),
-            _plan_allows=lambda action:True, _update_event_task_replay=Mock(),claim_event_task_rewards=claim,
+            _plan_allows=lambda action:True, _update_event_task_replay=replay_writer if replay_writer is not None else Mock(),
+            claim_event_task_rewards=claim,
             _event_mode_has_trusted_clear_evidence=lambda n,s,m:(s,m) in known,
             verify_battle=lambda:'perfect',mode_event=farm,clear_event_stage=battle), \
             patch.object(funded,'target',return_value=False),funded.boundary(app):
@@ -146,10 +147,19 @@ def test_only_pending_medals_no_early_replay_or_seal(tmp_path):
 def test_known_clear_but_task_missing_only_force_current_layer(tmp_path):
     e=make(2)
     known={('ZX-1','normal'),('ZX-EX-1','normal'),('ZX-EX-1','challenge')}
-    with scenario(tmp_path,e,visit(e,{('ZX-EX-1','challenge')})+visit(e),known=known) as calls:
+    writer=Mock()
+    with scenario(tmp_path,e,visit(e,{('ZX-EX-1','challenge')})+visit(e),known=known,replay_writer=writer) as calls:
         assert app._run_full_event_steps(e)==(True,True)
         assert calls==['claim',('force','ZX-EX-1','challenge'),'claim','farm']
-        app._update_event_task_replay.assert_not_called()
+        writer.assert_not_called()
+
+
+def test_selected_replay_writer_is_reachable_for_an_actual_rerun(tmp_path):
+    writer=Mock()
+    e=dict(make(2),kind='rerun')
+    with scenario(tmp_path,e,[],replay_writer=writer):
+        app._update_event_task_replay(e,'ZX-EX-1:challenge','pending_stamina','no battle')
+        writer.assert_called_once_with(e,'ZX-EX-1:challenge','pending_stamina','no battle')
 
 
 def test_no_new_unlock_if_due_but_unresolved(tmp_path):

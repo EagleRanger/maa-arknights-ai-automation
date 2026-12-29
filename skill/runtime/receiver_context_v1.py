@@ -40,10 +40,37 @@ def remember(root,data,run):
     data['_daily_run']=record
 
 
+def free_visit(app,run_id,folder):
+    """A boundary operation inside the current owner. No rotation or new queue."""
+    from unittest.mock import patch
+    from daily_base_notifications_v3 import collect
+    from task_axis_v1 import verified_free_collection
+    folder.mkdir(parents=True,exist_ok=True)
+    proof=folder/'receipt.json'
+    if (app._RUN_SUMMARY.get('page_attention') or {}).get('blocks_daily',False):
+        return dict(ok=False)
+    if app._maa_task_queue_running() is not False or not app.goto_main_menu():return dict(ok=False)
+    try:(folder/'claim').open('x').close()
+    except FileExistsError:
+        old=read_message(proof)
+        if (old.get('owner')==run_id and old.get('status')=='verified'
+                and old.get('ok') is True and old.get('returned_home') is True
+                and verified_free_collection(old.get('collection'))):
+            return old
+        return dict(ok=False,status='needs_review')
+    atomic_json(proof,dict(owner=run_id,status='collecting',ok=False))
+    with patch.object(app,'_evening_free_panel',True,create=True):
+        note=collect(app,claim_tasks=False)
+    ok=verified_free_collection(note)
+    result=dict(owner=run_id,ok=ok,returned_home=note.get('home_verified') is True,
+                status='verified' if ok else 'needs_review',collection=note)
+    atomic_json(proof,result)
+    return result
+
+
 def daily_status(root,record,alive):
-    from event_store_review_v1 import store_feedback
     from executor_result_notice_v1 import folder
-    from executor_turn_end_v1 import settled
+    from executor_turn_end_v1 import daily_outcome
     run=record['run_id']
     if not re.fullmatch(r'daily-[\w-]+',run):raise ValueError('日常编号不合法')
     out=root/'outputs'
@@ -61,25 +88,29 @@ def daily_status(root,record,alive):
             if state.get('run_id')!=run or state.get('controller_pid')!=record['controller_pid']:
                 return dict(row,status='checkpoint_mismatch',next_action='reconcile_only')
             from tools.ark_cooperation_control import brief
+            change=(state.get('cooperation') or {}).get('maa_update')
+            if change:row['maa_update']=change
             return dict(row,status='waiting_for_ai',checkpoint=str(cp),
                         attention=brief(cp.parent,run,state,alive),next_action='review_current_scene')
         return dict(row,status='running',next_action='wait')
-    shop=store_feedback(out,run) or {}
+    outcome,shop=daily_outcome(root,run,manifest)
     paid=shop.get('status')=='purchase_verified'
-    accounted=paid or shop.get('status')=='no_debit_verified'
-    clean=manifest.get('cleanup_verified') is True
-    complete=bool((manifest.get('business_complete') is True or accounted and settled(root,run))
-                  and not (shop and not accounted) and not manifest.get('error')
-                  and not manifest.get('remaining') and not manifest.get('unfinished_steps'))
+    clean=outcome['cleanup_verified']
+    complete=outcome['business_complete']
+    if 'verified_supplement' in outcome:row['verified_supplement']=outcome['verified_supplement']
     notice=read_message(d/'turn_end_result.json').get('status')
     if not notice:
         notice=('claimed' if (d/'claimed.json').exists() else
                 'waiting_for_turn' if (d/'observer_ready.json').exists() else 'chat_summary')
     summary=manifest.get('run_summary') or {}
+    if summary.get('maa_update_notice'):row['maa_update']=summary['maa_update_notice']
     farm=(summary.get('event') or {}).get('farm') or {}
     result={k:farm[k] for k in ('stage','status','actual_runs','sanity_consumed') if k in farm}
     action=('readback_only' if shop.get('action')=='readback_only' else
+            'identify_event' if shop.get('action')=='identify_event' else
             'verify_cleanup' if not clean else 'report' if complete else 'review_remaining')
+    if action=='identify_event':
+        row.update(required=shop['required'],event_id=shop['event_id'],plan=shop['evidence'])
     store=shop.get('summary') or shop.get('next')
     if paid and shop.get('items') and not all('pack' in x for x in shop['items']):
         # Infinite material summaries already report the actual item count.
@@ -109,7 +140,8 @@ def daily_status(root,record,alive):
                         store=f"剩余 {balance} 枚活动币，当前可换商品最低 {price} 枚，已保留余额。"
                     else:
                         store='没有符合当前兑换规则且买得起的商品，已保留活动币。'
-    status='completed' if complete and clean and accounted else manifest.get('status')
+    status='completed' if complete and clean else manifest.get('status')
+    if status=='completed' and not (complete and clean):status='partial_or_blocked'
     return dict(row,status=status,manifest_status=manifest.get('status'),business_complete=complete,cleanup_verified=clean,
                 next_action=action,store=store,result_channel=notice,
                 activity=result,remaining=manifest.get('unfinished_steps') or manifest.get('remaining') or [])

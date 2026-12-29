@@ -1,7 +1,7 @@
 {
   "repository": "EagleRanger/maa-arknights-ai-automation",
-  "version": "2.0.3",
-  "build_date": "2026-12-26",
+  "version": "2.0.4",
+  "build_date": "2026-12-29",
   "recommended_entrypoint": "runtime/ark.py",
-  "build_revision": "store-closeout-20261226-v203"
+  "build_revision": "direct-nav-balance-20261229-v204"
 }

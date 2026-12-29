@@ -6,7 +6,7 @@ from datetime import datetime
 from uuid import UUID,uuid4
 from ark_host.cooperation_v1 import atomic_json,read_message
 from executor_result_notice_v1 import (CLEANUP_ISSUES,blocking_reasons,folder,confirm,show,instruction as instruction_pending,
-                                       verified_store_closeout)
+                                       verified_store_closeout,verified_cleanup_only)
 
 def _native_events(stream,stop):
     # Skip oversized tool/image records without loading them. Keep incomplete lines for the next read.
@@ -201,19 +201,59 @@ def blocking_page_attention(outs,run,report):
                 and event.get('affected_scope')=='activity_signin')
 
 
+def daily_outcome(root, run, manifest):
+    """One business decision for the local report, receiver and AI. No UI or game commands."""
+    from event_store_review_v1 import daily_store_feedback
+    r=read_message(folder(root,run)/'pending.json').get('report') or {}
+    m=manifest
+    if m.get('run_id')!=run:raise ValueError('本轮回执身份不符')
+    shop=daily_store_feedback(root/'outputs',run,reports=(m,r)) or {}
+    accounted=shop.get('status') in ('purchase_verified','no_debit_verified')
+    clean=m.get('cleanup_verified') is True
+    ready=bool(m.get('finished_at') and m.get('status')!='running' and not m.get('error')
+               and not m.get('remaining') and not m.get('unfinished_steps')
+               and not r.get('decision_requests') and not r.get('has_error')
+               and not m.get('decision_requests') and not (shop and not accounted)
+               and not blocking_page_attention(root/'outputs',run,r))
+    done=ready and m.get('business_complete') is True and not r.get('domain_issues')
+    supplemental=verified_cleanup_only(root,m,r,shop) if ready and not clean else None
+    if supplemental and settled(root,run):
+        clean=done=True
+    if ready and not done and (accounted or any('理智' in str(i) for i in m.get('report_domain_issues') or ())):
+        done=settled(root,run)
+        if done and not clean:clean=bool(verified_store_closeout(root,m,shop))
+    action=('check_owner' if not m.get('finished_at') else
+            'reconcile_only' if shop.get('action')=='readback_only' else
+            'verify_cleanup' if not clean else 'closed' if done else 'resume_remaining')
+    outcome=dict(status=action,business_complete=bool(done),cleanup_verified=clean,store=shop.get('status'))
+    if supplemental and clean and done:outcome['cleanup_followup']=str(supplemental)
+    if done and not m.get('business_complete'):
+        from daily_farm_closeout_v1 import followup
+        joined=followup(root,run)
+        if joined:outcome['verified_supplement']=joined
+    return outcome,shop
+
+
 def settled(root,run):
     outs=root/'outputs';r=read_message(folder(root,run)/'pending.json').get('report') or {}
     m=read_message(outs/'run_manifests'/(run+'.json'))
     if blocking_reasons(root,run,busy=lambda:False):return False
     if r.get('decision_requests') or r.get('has_error') or m.get('remaining') or m.get('unfinished_steps'):return False
     if blocking_page_attention(outs,run,r):return False
+    if m.get('error') or m.get('decision_requests'):return False
     if m.get('business_complete') is True and r.get('workflow_completed') is True and not r.get('domain_issues'):return True
     # The original segment is immutable. Resolve only the explicitly evidenced
     # shop and cleanup gaps, not any other missing work.
-    from event_store_review_v1 import store_feedback
-    paid=store_feedback(outs,run) or {}
-    if paid.get('status') not in ('purchase_verified','no_debit_verified'):return False
+    from event_store_review_v1 import daily_store_feedback
+    paid=daily_store_feedback(outs,run,reports=(m,r)) or {}
     issues=set(r.get('domain_issues') or [])
+    if verified_cleanup_only(root,m,r,paid):return True
+    if any('理智' in i for i in issues):
+        from daily_farm_closeout_v1 import followup
+        if not followup(root,run):return False
+        issues={i for i in issues if i not in m.get('report_domain_issues',[])}
+        if not issues:return True
+    if paid.get('status') not in ('purchase_verified','no_debit_verified'):return False
     later_closeout=verified_store_closeout(root,m,paid)
     if later_closeout:
         issues-=CLEANUP_ISSUES
@@ -229,9 +269,12 @@ def settled(root,run):
             items=paid['items']
             start=datetime.fromisoformat(m['started_at']).timestamp()
             end=datetime.fromisoformat(m['finished_at']).timestamp()
-            return (m.get('cleanup_verified') is True and step.parent.name==run
-                    and step.name=='step-0' and paid['status']=='purchase_verified'
-                    and payment(step.parent/'plan.json',0)==paid
+            from event_shop_settlement_v1 import store_index
+            index=store_index(step,plan)
+            direct=payment(step.parent/'plan.json',index) if index is not None else None
+            return (m.get('cleanup_verified') is True and step.parent.name in (run,run+'-exchange')
+                    and paid['status']=='purchase_verified' and direct
+                    and all(direct.get(k)==paid.get(k) for k in ('run_id','items','evidence'))
                     and not action.get('pending') and action.get('orders')==items
                     and action.get('after')==items[-1]['shelf']
                     and all(start<=Path(item[k]).stat().st_mtime<=end
@@ -267,7 +310,8 @@ def _receipt_change(root,run):
     """Cheap wake-up key only. Actual authorization still comes from settled()."""
     outs=Path(root)/'outputs'
     area=outs/'daily_event_extras'/run
-    paths=[folder(root,run)/'pending.json',outs/'run_manifests'/(run+'.json'),
+    paths=[folder(root,run)/'pending.json',folder(root,run).parent/'cleanup_followup.json',
+           outs/'run_manifests'/(run+'.json'),
            area/'plan.json',area/'supervised_continuation.json']
     paths.extend(area.glob('step-*/payment_resolution.json'))
     def sig(p):

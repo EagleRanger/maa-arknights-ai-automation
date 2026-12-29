@@ -152,6 +152,23 @@ def copilot_mode(app, select):
     return mode
 
 
+def replay_period(data,event):
+    """Scope the existing ledger to this opening. Only the original writer persists it."""
+    name,start=event.get('name'),event.get('start')
+    if not name or not start:return data
+    events=data.get('events') or {}
+    row=events.get(name) or {}
+    prior=row.get('task_replay') or {}
+    if prior.get('event_start')==start:return data
+    current=dict(event_start=start,stages={})
+    updated=dict(row,task_replay=current)
+    if prior:
+        history=list(row.get('task_replay_history') or [])
+        history.append(prior)
+        updated['task_replay_history']=history
+    return dict(data,events={**events,name:updated})
+
+
 @contextmanager
 def boundary(app):
     """Observe only named proxy queues. Weekly annihilation has separate accounting."""
@@ -182,10 +199,19 @@ def boundary(app):
             def checked(*args,**kw):
                 nonlocal active
                 request,active=active,None
-                value=wait(*args,**kw)
-                if value is not True or not request or request[0].startswith('SSReopen-'):
-                    return value
+                if not request or request[0].startswith('SSReopen-'):
+                    return wait(*args,**kw)
                 stage,limit=request
+                try:
+                    value=wait(*args,**kw)
+                except Exception:
+                    app._RUN_SUMMARY.setdefault('proxy_outcomes',[]).append(
+                        dict(status='unknown',stage=stage,reason='wait_error'))
+                    raise
+                if value is not True:
+                    app._RUN_SUMMARY.setdefault('proxy_outcomes',[]).append(
+                        dict(status='unknown',stage=stage,reason='wait_not_confirmed'))
+                    return value
                 try:
                     log=app._get_current_maa_run_log() or ''
                     proof=verdict(app,stage,log,app._parse_fight_times_evidence(log),limit)
@@ -201,7 +227,25 @@ def boundary(app):
             hook('wait_maa_complete',checked)
         if all(callable(getattr(app,name,None)) for name in (
                 'mode_event_rerun_tasks','_update_event_task_replay','_load_event_progress')):
-            worker=app.mode_event_rerun_tasks
+            load=app._load_event_progress
+            def for_period(fn):
+                def scoped(event,*a,**kw):
+                    with patch.object(app,'_load_event_progress',lambda:replay_period(load(),event)):
+                        return fn(event,*a,**kw)
+                return scoped
+            worker=for_period(app.mode_event_rerun_tasks)
+            # The mission-board repair path can also write a challenge directly.
+            save=for_period(app._update_event_task_replay)
+            def write(event,stage,status,detail=''):
+                if event.get('start'):
+                    summary=app._RUN_SUMMARY.setdefault('event',{})
+                    view=summary.get('task_replay') or {}
+                    if view.get('event_start')!=event['start']:
+                        summary['task_replay']=dict(event_start=event['start'],stages={})
+                return save(event,stage,status,detail)
+            hook('_update_event_task_replay',write)
+            if callable(getattr(app,'_event_task_replay_deferred_today',None)):
+                hook('_event_task_replay_deferred_today',for_period(app._event_task_replay_deferred_today))
             record=app._update_event_task_replay
             def rerun(event):
                 table=((app._load_event_progress().get('events') or {}).get(
@@ -221,7 +265,7 @@ def boundary(app):
                     offset=len(rows)
                     if status=='failed' and fresh and fresh[-1]['stage']==name:
                         outcome=fresh[-1]
-                        if outcome['status']=='unknown':
+                        if outcome['status'] in ('unknown','no_runs'):
                             status='result_unknown'
                         detail+='; '+outcome['reason']
                     if status=='technical_error' and 'completed_sync_blocked' in detail:

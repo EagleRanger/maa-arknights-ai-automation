@@ -339,7 +339,12 @@ def trust_scope(app, data, folder, root):
         return
     original=notifications.OLD_COLLECT
     def collect(runtime,claim_tasks=False):
-        row=original(runtime,claim_tasks)
+        from base_trust_rotation_v1 import collect_with_visit
+        scope={'slots':state['builtin']} if state['mode']=='merge' else {}
+        binding=dict(client=data.get('game_package'),uid=data.get('game_uid'))
+        row=(collect_with_visit(original,app,claim_tasks,folder,expected=binding,**scope)
+             if runtime is app else original(runtime,claim_tasks))
+        if getattr(runtime,'_evening_free_panel',False):return row
         if (runtime is not app or not row.get('complete') or not row.get('home_verified')
                 or not row.get('one_click_collectables_cleared') or 'base_trust_rotation' in app._RUN_SUMMARY):
             return row
@@ -356,7 +361,6 @@ def trust_scope(app, data, folder, root):
                     crop_read(app,images[-1],(12,610,320,675),scale=3))
             if not uid or str(data.get('game_uid') or uid)!=str(uid):
                 raise ValueError('未核实同账号的基建前帧')
-            scope={'slots':state['builtin']} if state['mode']=='merge' else {}
             after_collect(app,row,folder,expected=dict(client=data['game_package'],uid=uid),**scope)
         except (ValueError,RuntimeError,OSError,ImportError) as exc:
             app._RUN_SUMMARY.setdefault('base_trust_rotation',{}).update(status='needs_review',reason=str(exc))
@@ -378,6 +382,7 @@ def assembled(data, checked, main=None, root=ROOT, operations=()):
     from maa_connection_v1 import protect
     from owned_app_exit_v1 import boundary as normal_exit
     from daily_base_trade_first_v1 import boundary as trade_first
+    from frame_pipeline_v1 import select_observer
     if main is not None:
         # Single modules do not install the full daily bootstrap (which checks
         # unrelated current-event maps). Use the existing common host services.
@@ -397,6 +402,7 @@ def assembled(data, checked, main=None, root=ROOT, operations=()):
             kwargs['max_attempts'] = min(kwargs.get('max_attempts', 5), data.get('max_attempts', 5))
             return original_compile(mode, **kwargs)
         with ExitStack() as stack:
+            stack.enter_context(select_observer())
             stack.enter_context(normal_exit(app))
             stack.enter_context(protect(app))
             stack.enter_context(patch.object(app, 'compile_execution_plan', compile_plan))
@@ -430,7 +436,7 @@ def assembled(data, checked, main=None, root=ROOT, operations=()):
     selected = resolve(read(Path(root) / HANDOFF))
     previous = list(sys.argv)
     try:
-        with selected_scope(selected, checked), ExitStack() as stack:
+        with selected_scope(selected, checked), select_observer(), ExitStack() as stack:
             stack.enter_context(normal_exit(app))
             stack.enter_context(protect(app))
             from executor_result_notice_v1 import stage
@@ -469,6 +475,11 @@ def assembled(data, checked, main=None, root=ROOT, operations=()):
                         remember(Path(root).resolve(),data,run_id)
                         arm(Path(root).resolve(),run_id)
                     from contextlib import nullcontext
+                    from task_axis_v1 import daily as axis_scope
+                    if run_id:
+                        from receiver_context_v1 import free_visit
+                        stack.enter_context(axis_scope(app,run_daily,Path(root)/'outputs/daily_cooperation'/run_id,
+                                                      run_id,visit_free=free_visit))
                     opted=data.get('enable_event_toolbox_in_daily') is True and data.get('game_package') in ('com.hypergryph.arknights','com.hypergryph.arknights.bilibili')
                     with (event_toolbox(app,run_id) if opted else nullcontext()), patch.object(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',data.get('allow_finite_event_currency') is True,create=True), patch.object(app,'_AUTO_EVENT_CURRENCY',data.get('auto_event_currency'),create=True), execution_vector(app,run_daily,run_id),patch.object(run_daily, 'ENGINE_SHA256', sha(Path(root) / run_daily.ENGINE_FILE)):
                         settle=run_daily.settle_manifest

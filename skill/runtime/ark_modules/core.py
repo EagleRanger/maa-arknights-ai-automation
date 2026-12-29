@@ -11,6 +11,8 @@ from typing import Callable, Mapping
 import hashlib
 import json
 import os
+import tempfile
+import time
 
 
 STATUSES = {"succeeded", "partial", "blocked", "failed", "interrupted", "unknown", "skipped"}
@@ -45,6 +47,41 @@ class Module:
     read_only: bool = False
 
 
+def _revision(path):
+    try:
+        st=path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return st.st_dev,st.st_ino,st.st_mtime_ns,st.st_size
+
+
+def atomic_json(path, data, *, durable=False):
+    """Write once. Only retry the same rename, never the action or the transaction."""
+    path=Path(path)
+    path.parent.mkdir(parents=True,exist_ok=True)
+    before=_revision(path)
+    text=json.dumps(data,ensure_ascii=False,indent=2)
+    with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=path.parent,
+                                     prefix='.'+path.name+'.',suffix='.tmp',delete=False) as stream:
+        tmp=Path(stream.name)
+        stream.write(text)
+        if durable:
+            stream.flush()
+            os.fsync(stream.fileno())
+    # Never delete the previous receipt. An unsuccessful, uniquely named
+    # draft is recovery evidence, not a committed result or a pending command.
+    for delay in (.004,.008,.016,.032,.064,None):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError as exc:
+            if os.name!='nt' or delay is None or getattr(exc,'winerror',None) not in (5,32,33):
+                raise
+            time.sleep(delay)
+            if _revision(path)!=before:
+                raise RuntimeError(f'回执在等待写入时已变化，保留较新结果：{path}') from exc
+
+
 class ReceiptStore:
     """One caller-owned run receipt; no second project state or scheduler."""
     def __init__(self, path):
@@ -54,28 +91,28 @@ class ReceiptStore:
         return json.loads(self.path.read_text(encoding="utf-8")) if self.path.exists() else None
 
     def save(self, value):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_name(self.path.name + ".tmp")
-        with temporary.open("w", encoding="utf-8") as stream:
-            json.dump(value, stream, ensure_ascii=False, indent=2)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(self.path)
+        atomic_json(self.path, value, durable=True)
 
 
 def batch_disposition(result):
     """Only explicit pre-action facts or verified effects can be skipped safely."""
     data=(result.get('data') if isinstance(result,dict) else result.data) or {}
     status=result.get('status') if isinstance(result,dict) else result.status
-    if status in ('unknown','interrupted') or data.get('needs_reconciliation') is True or data.get('next')=='reconcile_effect':
+    if (status in ('unknown','interrupted') or data.get('needs_reconciliation') is True
+            or status=='blocked' and data.get('submitted') is True
+            or data.get('reconciliation_required') is True or data.get('next')=='reconcile_effect'):
         return 'reconcile_effect'
-    if data.get('next')=='recover_current_page':return 'recover_current_page'
+    if data.get('next')=='recover_current_page' or (status in ('partial','failed','blocked') and
+            (data.get('preserve_scene') is True or data.get('worker_return') in ('manual_required','navigation_unverified')
+             or data.get('reason') in ('navigation_failed','navigation_unverified','manual_required'))):
+        return 'recover_current_page'
     if data.get('before_action') is True or data.get('next')=='continue_independent':return 'continue_independent'
     return 'record_result'
 
 
 def meets_dependency(row):
     if row is None:return False
+    if batch_disposition(row) in ('reconcile_effect','recover_current_page'):return False
     if not isinstance(row,dict):row=asdict(row)
     return bool(row.get('evidence')) and (row.get('status')=='succeeded' or
         row.get('status')=='skipped' and (row.get('data') or {}).get('skip_verified') is True)
@@ -99,7 +136,20 @@ class Dispatcher:
             keys.add(step.key)
         shape = [asdict(step) for step in steps]
         fingerprint = hashlib.sha256(json.dumps(shape, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        def snapshot():
+            path=getattr(store,'path',None)
+            return _revision(path) if isinstance(path,Path) else store.load()
+
+        def persist():
+            nonlocal expected
+            if snapshot()!=expected:
+                raise RuntimeError('原步骤回执已经变化，停止写回并核原任务')
+            store.save(receipt)
+            expected=snapshot()
+
+        expected=snapshot() if store else None
         receipt = store.load() if store else None
+        prior_journal = receipt is not None
         if receipt is not None and receipt.get("plan_sha256") != fingerprint:
             raise ValueError("receipt belongs to a different task plan; do not reuse it")
         receipt = receipt or {"schema_version": 1, "plan_sha256": fingerprint, "steps": {}}
@@ -107,15 +157,21 @@ class Dispatcher:
         for step in steps:
             module = self.modules[step.module]
             old = receipt["steps"].get(step.key)
-            if uncertain is not None and not (old and old['status']=='succeeded' and not module.read_only):
+            if uncertain is not None and not (old and meets_dependency(old) and not module.read_only):
                 result=Result('blocked','前项需要接回或对账，本项未启动',data={'before_action':True,'blocked_by':uncertain})
                 results[step.key]=result
+                # Persist the non-dispatch, never overwrite the original action
+                # receipt when this is only recovery of an interrupted batch.
+                if store and not prior_journal and old is None:
+                    receipt['steps'][step.key]=asdict(result)
+                    persist()
                 if on_result:on_result(step.key,result)
                 continue
-            if old and not module.read_only and old["status"] != "blocked":
+            if old and not module.read_only and (
+                    old["status"] != "blocked" or batch_disposition(old)=='reconcile_effect'):
                 # A previous success is preserved as historical execution. All
                 # uncertain mutations require reconciliation, never auto-retry.
-                if old["status"] == "succeeded":
+                if old["status"] == "succeeded" and meets_dependency(old):
                     result = Result("succeeded", old["detail"], tuple(old["evidence"]),
                                     dict(old.get("data", {}), reused_previous_effect=True))
                 elif old['status']=='skipped' and meets_dependency(old):
@@ -136,7 +192,7 @@ class Dispatcher:
                 continue
             receipt["steps"][step.key] = {"status": "running", "module": step.module}
             if store:
-                store.save(receipt)  # Persist before a possibly committing action.
+                persist()  # Persist before a possibly committing action.
             try:
                 result = module.run(dict(step.inputs))
                 if not isinstance(result, Result):
@@ -144,19 +200,20 @@ class Dispatcher:
             except (KeyboardInterrupt, SystemExit):
                 receipt["steps"][step.key] = asdict(Result("interrupted", "任务被中断，现场未自动关闭"))
                 if store:
-                    store.save(receipt)
+                    if snapshot()==expected:
+                        persist()
                 raise
             except Exception as exc:
                 # A thrown exception cannot prove that an external action failed
                 # before taking effect. Preserve unknown for mutating modules.
                 result = Result("failed" if module.read_only else "unknown",
                                 type(exc).__name__ + ": " + str(exc))
+            receipt["steps"][step.key] = asdict(result)
+            if store:
+                persist()
             results[step.key] = result
             if batch_disposition(result) in ('reconcile_effect','recover_current_page'):uncertain=step.key
             if on_result: on_result(step.key, result)
-            receipt["steps"][step.key] = asdict(result)
-            if store:
-                store.save(receipt)
         return results
 
 

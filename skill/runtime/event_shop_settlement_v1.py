@@ -19,6 +19,24 @@ def store_lock(folder):
     return folder.parent.parent/'pending_payments'/(token+'.json'),t
 
 
+def store_index(folder,plan,*,during_submit=False):
+    """Accept a unique final store only after all preceding side tasks settled."""
+    tasks=plan.get('tasks') or []
+    results=plan.get('results') or []
+    index=len(tasks)-1
+    if (index<0 or Path(folder).name!=f'step-{index}'
+            or tasks[index].get('kind')!='event_store' or tasks[index].get('id')!='SS@Store@Begin'
+            or len(set(t.get('id') for t in tasks))!=len(tasks)
+            or len(results) not in ({index,index+1} if during_submit else {index+1})):
+        return None
+    for i,t in enumerate(tasks[:index]):
+        if (t.get('kind')!='side' or not t.get('id') or results[i].get('id')!=t['id']
+                or results[i].get('status') not in ('verified_skip','effect_verified')):
+            return None
+    if len(results)>index and results[index].get('id')!=tasks[index]['id']:return None
+    return index
+
+
 def reserve(folder):
     folder=Path(folder).resolve();lock,_=store_lock(folder);lock.parent.mkdir(parents=True,exist_ok=True)
     try:

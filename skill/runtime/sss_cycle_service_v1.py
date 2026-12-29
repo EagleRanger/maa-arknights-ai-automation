@@ -36,14 +36,20 @@ def reconcile_cycles(previous, current, now=None):
     """Keep historical clears, but never inherit current-cycle completion."""
     cycle = reward_window(now)
     area = current.get('area_period')
-    area_verified = bool(area and not area.startswith('unverified-'))
+    area_verified = bool(isinstance(area,str) and area.strip() and not area.startswith('unverified-'))
+    reward_cycle_changed = previous.get('reward_cycle') != cycle['id']
+    area_period_changed = area_verified and previous.get('area_period') != area
+    reusable = (area_verified and current.get('reward_cycle',cycle['id'])==cycle['id']
+                and not reward_cycle_changed and not area_period_changed)
     return {
         'reward_cycle': cycle['id'], 'next_reward_refresh': cycle['end'],
-        'reward_cycle_changed': previous.get('reward_cycle') != cycle['id'],
+        'reward_cycle_changed': reward_cycle_changed,
         'area_period': area if area_verified else None,
-        'area_period_changed': area_verified and previous.get('area_period') != area,
+        'area_period_changed': area_period_changed,
         'reward_counts': current.get('reward_counts', {}),
         'historical_regions': list(previous.get('completed_regions') or []),
+        'prior_cycle_evidence_reusable': reusable,
+        'current_cycle_live_audit_required': not reusable,
         'must_inspect_tasks': True, 'must_inspect_region_records': True,
         'daily_entry_expired': False,
     }

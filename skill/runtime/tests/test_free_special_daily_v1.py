@@ -194,3 +194,26 @@ def test_mixed_claim_and_unknown_and_explicit_off():
     assert award_status([dict(status='deferred',special_disabled=True)])[0]=='verified_skip'
     assert award_status([dict(status='no_visible_marks')])[0]=='verified_skip'
     assert award_status([dict(status='verified_claim',claims=[])])[0]=='unverified'
+
+
+@pytest.mark.parametrize('special_proved',[True,False])
+def test_same_visit_requires_independent_main_and_special_evidence(tmp_path,special_proved):
+    def main_frame(mark):
+        img=np.zeros((1080,1920,3),np.uint8)
+        img[136:218,1550:1820]=(220,155,0)
+        return dict(image=img,rows=[('领取全部',1690,177)] if mark else [],
+                    bar=dict(active='主线任务',marked=(['主线任务'] if mark else [])+[m.TAB],
+                             points={m.TAB:(1760,50)}))
+    empty=page(button=False,mark=False)
+    after=[empty,empty,'home'] if special_proved else [page()]*4
+    app,run=episode(tmp_path,['home',main_frame(True),main_frame(False),page(),*after])
+    receipt=run()
+    assert receipt['status']==('verified_claim' if special_proved else 'needs_review')
+    assert receipt['claims'][0]==dict(tab='主线任务',before='frame1',after='frame2')
+    if special_proved:
+        second=receipt['claims'][1]
+        assert (second['tab'],second['before'],second['after'])==(m.TAB,'frame3','frame5')
+    else:
+        assert receipt['pending_claim']['tab']==m.TAB and len(receipt['claims'])==1
+    assert run() is receipt
+    assert [c.args for c in app.tap.call_args_list]==[(1134,870),(1690,177),(1760,50),(1660,995)]

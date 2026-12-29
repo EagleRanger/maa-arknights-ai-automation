@@ -33,23 +33,79 @@ def window(row):
                  for k in ('UtcStartTime','UtcExpireTime'))
 
 
+def season_profile(registry,event_name,begin):
+    """Return only the archived profile for this calendar period."""
+    stamp=begin.astimezone(CN).isoformat()
+    direct=registry.get(str(event_name)+'|'+stamp)
+    if isinstance(direct,dict):return direct,'profile_exact'
+    matches=[]
+    for identity,profile in registry.items():
+        try:name,recorded=identity.rsplit('|',1)
+        except ValueError:continue
+        if key(name)==key(event_name) and recorded==stamp and isinstance(profile,dict):
+            matches.append(profile)
+    return (matches[0],'profile_normalized_title') if len(matches)==1 else ({},'calendar_only')
+
+
+def verified_shop(profile,end):
+    """Return a usable, period-bound shop identity or ``None``.
+
+    The calendar discovers activity windows; a profile is only archival
+    evidence.  An old or malformed profile must not turn the calendar's
+    retention into a daily store wake-up.
+    """
+    shop=profile.get('shop') if isinstance(profile,dict) else None
+    if not isinstance(shop,dict) or not all(isinstance(shop.get(k),str) and shop[k].strip()
+                                            for k in ('name','currency','closes')):
+        return None
+    try:closes=datetime.fromisoformat(shop['closes'])
+    except ValueError:return None
+    if closes.tzinfo is None or closes<=end:return None
+    return shop
+
+
+def event_archive(event_name,begin,end,stages,profile_source,profile):
+    return dict(event=event_name,start=begin.isoformat(),end=end.isoformat(),
+                stages=sorted(str(x) for x in stages),source='MAA StageActivityV2',
+                profile_source=profile_source,store_profile=bool(profile.get('shop')))
+
+
+def decision_request(packet,tasks,reason):
+    """A de-duplicable, read-only request for missing current-period evidence."""
+    needs_store=any(task.get('status')=='needs_store_identity' for task in tasks)
+    needs_board=reason=='task_or_medal_evidence_unverified' or any(
+                    task.get('kind') in ('unmapped','side') and task.get('status')=='needs_review'
+                    for task in tasks)
+    required=['current_event_lobby_identity']
+    if needs_store:required.extend(['store_name_and_currency_if_spending','store_close_time_if_known'])
+    if needs_board:required.extend(['task_board_terminal_page','medal_set_counts'])
+    if any(task.get('status')=='unlimited_guard_unverified' for task in tasks):
+        required.append('maa_store_task_scope')
+    request=dict(kind='event_identity_or_board',reason=reason,event=packet['event'],
+                 archive=packet.get('archive'),required=required)
+    request['request_key']=sha256(json.dumps(request,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
+    return request
+
+
 def plan(install,calendar,event_name,now,maa_version,*,client='Official',profiles=None):
     if now.tzinfo is None:raise ValueError('timezone required')
     install=Path(install);data=calendar.get(client) or {}
     registry=(read_message(PROFILES) if profiles is None else profiles).get('seasons',{})
-    matches=[];calendar_stages=[]
+    matches=[];calendar_stages=[];season={};archive=None
     for story in (data.get('sideStoryStage') or {}).values():
         a=story.get('Activity') or {}
         if not event_name or key(a.get('StageName'))!=key(event_name):continue
         begin,end=window(a)
-        review=registry.get(event_name+'|'+begin.astimezone(CN).isoformat(),{})
-        close=(review.get('shop') or {}).get('closes')
-        if begin<=now<=end or (close and end<now<datetime.fromisoformat(close)):
-            matches.append((begin,end))
+        review,profile_source=season_profile(registry,event_name,begin)
+        shop_identity=verified_shop(review,end)
+        # After the event, only a same-period archive with an explicit close
+        # can revive its store.  Never infer a generic fourteen-day window.
+        if begin<=now<=end or (shop_identity and end<now<datetime.fromisoformat(shop_identity['closes'])):
+            matches.append((begin,end,review,profile_source))
             calendar_stages=story.get('Stages') or []
     if len(matches)!=1:return []
-    begin,end=matches[0];tasks=[];seen=set()
-    season=registry.get(event_name+'|'+begin.astimezone(CN).isoformat(),{})
+    begin,end,season,profile_source=matches[0];tasks=[];seen=set()
+    archive=event_archive(event_name,begin,end,calendar_stages,profile_source,season)
     for item in data.get('miniGame',[]):
         if now>end or key(item.get('Activity'))!=key(event_name):continue
         start,stop=window(item)
@@ -59,7 +115,7 @@ def plan(install,calendar,event_name,now,maa_version,*,client='Official',profile
         seen.add(node)
         if not m:
             tasks.append(dict(id=node,kind='unmapped',gui_item=item.get('Display'),tip_key=item.get('TipKey'),
-                status='needs_review',window_end=stop.isoformat(),spending=False))
+                status='needs_review',window_end=stop.isoformat(),spending=False,archive=archive))
             continue
         source=install/'resource/tasks/MiniGame'/(m[1]+'.json')
         required=version(item.get('MinimumRequired'))
@@ -68,11 +124,12 @@ def plan(install,calendar,event_name,now,maa_version,*,client='Official',profile
         tasks.append(dict(id=node,kind='side',gui_item=item.get('Display'),tip_key=item.get('TipKey'),
             game_page=(season.get('activities') or {}).get(node),
             status='requires_live_validation' if supported else 'unsupported_on_install',
-            minimum=item.get('MinimumRequired'),window_end=stop.isoformat(),spending=False))
+            minimum=item.get('MinimumRequired'),window_end=stop.isoformat(),spending=False,
+            archive=archive))
     shop=read_message(install/'resource/tasks/Stages/base.json')
     guarded=all(k in shop for k in ('SS@Store@Begin','SS@Store@CheckUnlimited','SS@Store@Purchase')) and (
         shop.get('SS@Store@CheckUnlimited',{}).get('next')==['Stop'])
-    shop_identity=season.get('shop')
+    shop_identity=verified_shop(season,end)
     if shop_identity and now>=datetime.fromisoformat(shop_identity['closes']):return tasks
     if guarded:
         # Inventory may expand mid-event. Keep completed map rewards independent,
@@ -85,9 +142,10 @@ def plan(install,calendar,event_name,now,maa_version,*,client='Official',profile
                                       sort_keys=True).encode()).hexdigest()
         tasks.append(dict(id='SS@Store@Begin',kind='event_store',gui_item='活动商店',
             identity=shop_identity,finite_only=True,status='requires_live_validation' if shop_identity else 'needs_store_identity',
-            stock_epoch=stock_epoch,window_end=shop_identity['closes'] if shop_identity else end.isoformat()))
+            stock_epoch=stock_epoch,window_end=shop_identity['closes'] if shop_identity else end.isoformat(),
+            archive=archive))
     elif 'SS@Store@Begin' in shop:
-        tasks.append(dict(id='SS@Store@Begin',kind='event_store',gui_item='活动商店',status='unlimited_guard_unverified',window_end=end.isoformat()))
+        tasks.append(dict(id='SS@Store@Begin',kind='event_store',gui_item='活动商店',status='unlimited_guard_unverified',window_end=end.isoformat(),archive=archive))
     return tasks
 
 
@@ -151,6 +209,14 @@ def prepare_packet(install,event_name,now,maa_version,run_id,account_id=None,*,c
     install=Path(install);path=install/'cache/gui/StageActivityV2.json'
     tasks=plan(install,read_message(path),event_name,now,maa_version,client=client)
     if not tasks:return None
+    # ``archive`` is a human/AI hand-off description, not a business input.
+    # Keep it once on the packet so a wording/source change cannot invalidate
+    # a previously compiled task's condition or store flow identity.
+    archives=[]
+    for task in tasks:
+        archive=task.pop('archive',None)
+        if archive and archive not in archives:archives.append(archive)
+    archive=archives[0] if len(archives)==1 else None
     account_scope=sha256((client+':'+str(account_id)).encode()).hexdigest() if account_id else 'run:'+run_id
     for task in tasks:
         src=(install/'resource/tasks/MiniGame'/(task['id'].split('@')[1]+'.json') if task['kind']=='side'
@@ -178,7 +244,7 @@ def prepare_packet(install,event_name,now,maa_version,run_id,account_id=None,*,c
         task['progress_key']=sha256(json.dumps(progress,sort_keys=True).encode()).hexdigest()
     code_root=Path(__file__).resolve().parent
     fixed_sources=('daily_event_toolbox_v1.py','event_toolbox_gui_v1.py','event_shop_settlement_v1.py','tools/maa_gui_control_v1.py','config/event_toolbox_profiles.json')
-    return dict(run_id=run_id,event=event_name,backend='MAA.exe',status='pending',tasks=tasks,
+    return dict(run_id=run_id,event=event_name,backend='MAA.exe',status='pending',tasks=tasks,archive=archive,
                 tested_sources={n:sha256((code_root/n).read_bytes()).hexdigest() for n in fixed_sources},
                 account_scope=account_scope, store_compat=compatibility(install,client),
                 calendar_sha256=sha256(path.read_bytes()).hexdigest(),
@@ -215,8 +281,9 @@ def exchange_packet(app,run_id,now):
         name=a.get('StageName')
         if not name:continue
         start,end=window(a)
-        season=seasons.get(name+'|'+start.astimezone(CN).isoformat(),{})
-        closes=(season.get('shop') or {}).get('closes')
+        season,_=season_profile(seasons,name,start)
+        shop=verified_shop(season,end)
+        closes=shop and shop['closes']
         if closes and end<now<datetime.fromisoformat(closes):
             candidates.append((closes,name,start,end))
     if not candidates:return
@@ -228,9 +295,10 @@ def exchange_packet(app,run_id,now):
         packet=prepare_packet(install,name,now,app._maa_version_from_deps(str(install)),
                               run_id,account['uid'],client=client)
         tasks=(packet or {}).get('tasks') or []
-        if len(tasks)!=1 or tasks[0].get('status')!='requires_live_validation':continue
+        if len(tasks)!=1:continue
         task=tasks[0]
-        if task.get('kind')!='event_store' or not task.get('identity'):continue
+        if task.get('kind')!='event_store':continue
+        if task.get('status')!='requires_live_validation' or not task.get('identity'):continue
         scope=dict(account=packet['account_scope'],package=app.PKG,event=name,
                    start=start.isoformat(),closes=closes,stock=task['progress_key'],
                    spending=getattr(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',True) is True,
@@ -306,28 +374,50 @@ def earned_rewards(app,packet,folder,now):
     check(len(hits)==1,'未确认唯一活动任务入口')
     idle()
     app.tap(*hits.pop());app.wait(2)
-    count=empty=0
+    count=empty=changed_pages=0
+    board_frames=[];previous=None;claimed_all=False;single_page=False;last_claim=None
     for n in range(20):
         idle()
         frame,rows=gui.observe(app,folder,'reward_check_'+str(n))
+        board_frames.append(frame['screenshot'])
         check(any(gui.label_hits(rows,t) for t in labels) and _clear_navigation(rows),'任务页面未确认')
         buttons=[(x,y) for t,x,y in rows if t in ('一键领取','领取全部','全部领取')]
+        is_global=bool(buttons)
+        signature=tuple(sorted((key(t),round(y/30)) for t,x,y in rows if 100<y<1000 and key(t)))
         if not buttons:buttons=[(x,y) for t,x,y in rows if t in ('领取','领取奖励') and 900<x<1880]
         if not buttons:
             check(not any('待领取' in t for t,x,y in rows),'有待领取但未定位到按钮')
-            empty+=1
-            if empty==2:break
-            app.wait(1)
+            check(signature,'任务页内容未识别')
+            # An attested "claim all" transition may have no second page.
+            # A blank screen, or a single card's claim, cannot establish this.
+            single_page=claimed_all and any(t in ('已领取','全部已领取','奖励已领取') for t,x,y in rows)
+            if previous is not None and signature==previous:
+                empty+=1
+                if (changed_pages or single_page) and empty==1:break
+                raise ValueError('任务列表未证实翻页终点')
+            empty=0
+            if previous is not None:changed_pages+=1
+            previous=signature
+            if single_page and not callable(getattr(app,'swipe',None)):
+                app.wait(1)
+                continue
+            check(callable(getattr(app,'swipe',None)),'任务列表需要翻页核验')
+            idle();app.swipe(1270,885,1270,420,850);app.wait(2)
             continue
+        check(last_claim!=signature,'同一领取页面未变化；只复核，不重复点击')
+        last_claim=signature
+        previous=None
         empty=0
         idle();app.tap(*buttons[0]);app.wait(2)
         check(app._drain_reward_sequence(),'领取后未确认到账，不能重复领取')
+        claimed_all=is_global
         count+=1
-    check(empty==2,'活动任务仍待核实')
+    check((changed_pages or single_page) and empty==1,'活动任务仍待核实')
     idle();app.back();app.wait(2)
     _,words=gui.observe(app,folder,'reward_lobby')
     check(len(gui.label_hits(words,label))==1 and _clear_navigation(words),'领奖后未回大厅')
-    return dict(status='verified',source='task_page',claimed_buttons=count,evidence=frame['screenshot'])
+    return dict(status='verified',source='task_page',claimed_buttons=count,evidence=frame['screenshot'],
+                task_board_pages=changed_pages+1,task_board_evidence=board_frames)
 
 
 def stage(app,run_id):
@@ -366,30 +456,55 @@ def _run_packet(app,run_id,packet):
     elif prior.get('run_id')!=run_id or prior.get('event')!=packet['event']:
         raise ValueError('existing event plan belongs to another run/event')
     summary=app._RUN_SUMMARY['event_toolbox_tail']=dict(status='pending',evidence=str(out),event=packet['event'])
+    if prior and prior.get('account_scope')!=packet.get('account_scope'):
+        raise ValueError('existing event plan belongs to another account')
+    if prior.get('results'):
+        # Never replace a prior effect with a newly compiled discovery request.
+        summary['status']=prior.get('status','pending')
+        return True
+    unknown=[task for task in packet['tasks'] if task.get('status') in
+             ('needs_store_identity','unlimited_guard_unverified','needs_review')]
+    unknown=[task for task in unknown if task.get('kind')!='event_store'
+             or getattr(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',True) is True]
+    if unknown:
+        request=decision_request(packet,unknown,'calendar_identity_needs_live_readback')
+        prior_request=prior.get('decision_request') or {}
+        reused=prior_request.get('request_key')==request['request_key']
+        packet.update(status='needs_identity_readback',decision_request=request,results=[])
+        atomic_json(out,packet)
+        summary.update(status='needs_identity_readback',decision_request=request,
+                       decision_request_reused=reused)
+        # Missing identity never licenses a GUI probe, task claim or purchase.
+        # A later same-period verified profile recompiles a normal packet.
+        return True
     print('ARK_EVENT_TOOLBOX '+json.dumps(dict(run_id=run_id,plan=str(out),event=packet['event']),
                                           ensure_ascii=False),flush=True)
     # Unknown tools still need review. A player-authorized, compiled MAA
     # finite store does not require an earlier purchase to prove permission.
     reviewing=os.environ.get('ARK_EVENT_TOOLBOX_VALIDATE')=='1'
     from event_toolbox_gui_v1 import attempt
-    if prior.get('results'):
-        # Re-entering the same step is a read, never a new submission.
-        if prior.get('account_scope')!=packet.get('account_scope'):
-            raise ValueError('existing event plan belongs to another account')
-        summary['status']=prior.get('status','pending')
-        return True
+    if prior.get('status')=='needs_identity_readback':
+        old=prior.get('archive') or {}
+        new=packet.get('archive') or {}
+        if not old.get('start') or any(old.get(k)!=new.get(k) for k in ('event','start','end')):
+            raise ValueError('待核活动已换期，不借用旧单')
+        atomic_json(out,packet)
     if packet.get('exchange'):
         try:
             rewards=earned_rewards(app,packet,out.parent/'step-0',datetime.now(CN))
         except (OSError,KeyError,ValueError,TypeError) as exc:
             packet.update(status='needs_review',reward_problem=str(exc))
             summary.update(status='needs_review',detail=str(exc))
+            summary['decision_request']=decision_request(packet,packet['tasks'],
+                'task_or_medal_evidence_unverified')
+            packet['decision_request']=summary['decision_request']
             atomic_json(out,packet)
             return app._maa_task_queue_running() is False
         packet['earned_rewards']=summary['earned_rewards']=rewards
         atomic_json(out,packet)
     packet['results']=[]
     for i,task in enumerate(packet['tasks']):
+        if i>0 and task.get('kind')=='event_store':atomic_json(out,packet)
         # A player who selected free activities has no purchase to reconcile.
         # This is a per-run opt-out, never a sold-out or season-complete flag.
         if task['kind']=='event_store' and getattr(app,'_EVENT_TOOLBOX_AUTO_SPEND_ALLOWED',True) is not True:

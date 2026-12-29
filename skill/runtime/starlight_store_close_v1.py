@@ -303,8 +303,9 @@ def scan_only(folder,ocr=None,*,apply=False,observed=None):
     from event_map_reuse_v1 import standard_frame
     folder=Path(folder).resolve()
     plan=read_message(folder.parent/'plan.json')
-    if (plan.get('backend')!='MAA.exe' or len(plan.get('tasks',[]))!=1
-            or folder.name!='step-0' or not plan.get('event')
+    from event_shop_settlement_v1 import store_index
+    index=store_index(folder,plan,during_submit=observed is not None)
+    if (plan.get('backend')!='MAA.exe' or index is None or not plan.get('event')
             or (folder.parent/'supervised_continuation.json').exists()):return
     lock,task=store_lock(folder)
     raw=read_message(folder/'action.json')
@@ -319,7 +320,7 @@ def scan_only(folder,ocr=None,*,apply=False,observed=None):
             or raw.get('node_counts')!={'Swipe':len(trace)} or raw.get('progress_events')!=len(trace)
             or ret.get('status')!='home_verified' or ret.get('panel')!='shelf'
             or ret.get('shelf_evidence')!=raw.get('after')):return
-    rows=plan.get('results') or []
+    rows=(plan.get('results') or [])[index:]
     if rows:
         if len(rows)!=1 or rows[0].get('id')!=task['id']:return
         if any(rows[0].get(k)!=v for k,v in raw.items() if k!='status'):return

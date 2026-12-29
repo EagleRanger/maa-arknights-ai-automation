@@ -22464,6 +22464,10 @@ def detect_mumu_adb_port():
             # connect到新端口
             subprocess.run([ADB, "connect", DEVICE],
                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
+            # The installed (native-only) route deliberately has no writable GUI.
+            from maa_connection_v1 import context as connection_context
+            if connection_context().get('route')=='installed':
+                return True
             # 🔴 同步更新MAA gui.json连接地址 (2026-06-29: MAA用固定端口, MuMu端口变化时连不上)
             # Legacy gui.json is optional. Never fabricate it for a current MAA workspace.
             gui_json_path = os.path.join(MAA_CONFIG, "gui.json")

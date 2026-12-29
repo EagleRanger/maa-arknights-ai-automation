@@ -47,9 +47,32 @@ def close_maa(app):
     if len(owned) != 1 or app._maa_task_queue_running() is not False:
         raise RuntimeError('MAA 实例或空闲状态未确认，保留现场')
     proc = owned[0]
+    # Slow WPF shutdown can outlive the main HWND. Only fresh close events
+    # for this request permit a longer wait on this exact process.
+    cursor=None
+    try:
+        gui=Path(app.MAA_GUI_LOG)
+        st=gui.stat()
+        cursor=(st.st_ino,st.st_size)
+    except (OSError,TypeError,AttributeError):
+        pass
     try:
         request_close(app.MAA_PATH, proc)
-        proc.wait(timeout=20)
+        try:
+            proc.wait(timeout=20)
+        except psutil.TimeoutExpired:
+            if not cursor:raise
+            with gui.open('rb') as f:
+                if gui.stat().st_ino!=cursor[0] or f.seek(0,2)<cursor[1]:raise
+                f.seek(cursor[1])
+                fresh=f.read(262144)
+            if not (b'Shutdown called by' in fresh or b'MaaAssistantArknights GUI exited' in fresh):raise
+            present=processes(app.MAA_PATH)
+            if present:
+                if present!=[proc] or app._maa_task_queue_running() is not False:raise
+                # On the observed slow machine the process outlived "GUI exited"
+                # by over 100 s. No more messages, kills or retries.
+                proc.wait(timeout=160)
     except psutil.NoSuchProcess:
         pass
     except psutil.TimeoutExpired as exc:
@@ -200,11 +223,50 @@ def boundary(app):
     original_write = getattr(app, '_atomic_write_json', None)
     original_cli = getattr(app, '_run_mumu', None)
     cold_launch = None
+    waiting_manager=None
+    def observe_manager(status):
+        state=getattr(app,'_RUN_SUMMARY',None)
+        if isinstance(state,dict):
+            state.setdefault('manager_lifecycle',[]).append(status)
+
+    def remember(identity):
+        record=manager_record(app)
+        record.parent.mkdir(parents=True,exist_ok=True)
+        original_write(str(record),identity)
+
+    def try_late_manager():
+        nonlocal waiting_manager
+        if not waiting_manager:return
+        live=manager_identity(app)
+        if live==waiting_manager:
+            remember(live)
+            observe_manager('owned_root_observed_late')
+            waiting_manager=None
+        elif live or not manager_present(waiting_manager):
+            observe_manager('candidate_changed')
+            waiting_manager=None
+
+    def pending_identity(exe,start):
+        # A process alone is never a close ticket. Remember just the exact
+        # CLI-created candidate and require its normal root to appear later.
+        import psutil
+        candidates=processes(exe)
+        if len(candidates)==1:
+            proc=candidates[0]
+            try:
+                born=proc.create_time()
+                if born>=start-.05 and '--from-oem' in proc.cmdline()[1:]:
+                    return dict(exe=str(exe),pid=proc.pid,born=born)
+            except (psutil.Error,OSError,AttributeError):pass
+        return None
+
     def cli(*args, **kwargs):
-        nonlocal cold_launch
+        nonlocal cold_launch,waiting_manager
         launching = args[:1] == ('control',) and 'launch' in args
+        if not launching:try_late_manager()
         new_manager = launching and manager_identity(app) is None
         if new_manager:
+            waiting_manager=None
             cold_launch = time.time()
         result = original_cli(*args, **kwargs)
         recovery = getattr(app, '_RUN_SUMMARY', {}).get('mumu_mainnx_recovery', {})
@@ -218,9 +280,12 @@ def boundary(app):
                 time.sleep(.2)
                 identity = manager_identity(app)
             if identity and identity['born'] >= cold_launch - .05:
-                record = manager_record(app)
-                record.parent.mkdir(parents=True, exist_ok=True)
-                original_write(str(record), identity)
+                remember(identity)
+                observe_manager('owned_on_launch')
+            elif not identity:
+                exe=Path(app.MUMU_CLI).with_name('MuMuNxMain.exe').resolve()
+                waiting_manager=pending_identity(exe,cold_launch)
+                observe_manager('awaiting_root' if waiting_manager else 'launch_unverified')
             cold_launch = None
         return result
     def write(path, data):
@@ -284,8 +349,11 @@ def boundary(app):
                 app.log(f'退出前角标检查失败：{exc}', 'WARN')
         close()
         try:
+            try_late_manager()
             stop_vm(app)
+            try_late_manager()
             manager = close_manager(app)
+            observe_manager(manager)
         finally:
             app.stop_log_viewer()
         app.log(f'MAA 已退出，绑定的 MuMu 实例已关机；MuMu 主程序：{manager}；共享服务保留')

@@ -311,6 +311,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description='明日方舟公共接口；不带子命令只显示帮助，不启动游戏')
     subs = parser.add_subparsers(dest='command')
     subs.add_parser('current',help='只读当前安装的进度、原会话及下一步；不启动游戏')
+    p=subs.add_parser('maa-update',help='按已绑定的 MAA 读取本版变更与任务影响，不启动或安装')
+    p.add_argument('--task',help='例如 daily、base、store、sss、roguelike')
+    p.add_argument('--channel',choices=('stable','beta','alpha'),help='对比官方目标通道，只读版本资料，不切换通道')
+    p=subs.add_parser('axis',help='查看原日常，或在下一安全边界调整后续步骤，不重开')
+    p.add_argument('--run-id',required=True)
+    p.add_argument('--action',choices=('pause','resume','hold-farm','unhold-farm','harvest','cancel-insert','material'))
+    p.add_argument('--target',default='',help='material 的本期目标材料 ID')
+    p.add_argument('--revision',type=int)
+    p.add_argument('--request-id')
+    p.add_argument('--source')
+    p=subs.add_parser('locate',help='在已打开的空闲 MAA 定位工具；不启动任务、不修改模式')
+    p.add_argument('task',choices=('stronghold','stronghold-badges'))
     p=subs.add_parser('preferences',help='查看个人习惯；提供修改文件默认只预览')
     p.add_argument('--stage',help='查本账号指定关的私人打法；仅建议，不执行')
     p.add_argument('--layer',choices=('normal','challenge','hard'))
@@ -357,6 +369,7 @@ def main(argv=None):
     p.add_argument('--output', required=True); p.add_argument('--plan', required=True)
     p = subs.add_parser('finish', help='结束本次任务：内部补收新待办后关闭，不重跑日常')
     p.add_argument('--output', required=True); p.add_argument('--collection-key')
+    p.add_argument('--source-run-id',help='本次确为原日常理智补刷时，仅关联已结算的同活动同关结果')
     p = subs.add_parser('continue', help='在原会话继续一个业务目标，不手工拼内部步骤')
     p.add_argument('task', choices=EXECUTABLE_CHOICES); p.add_argument('--output', required=True); p.add_argument('--inputs')
     p = subs.add_parser('debug', help='异常接回/研发配套，不是用户业务目标')
@@ -375,12 +388,46 @@ def main(argv=None):
         cmd.add_argument('--prepare',action='store_true',default=None);cmd.add_argument('--preset',choices=('zizai',))
     p=subs.add_parser('resume',help='按原会话回执续一个未执行的步骤；不重放已完成或不明操作')
     p.add_argument('--output',required=True);p.add_argument('--check-only',action='store_true')
+    for name in ('resume','append','continue','finish','action'):
+        subs.choices[name].add_argument('--request-id',help='原指令编号；重发沿用同号以免重复提交')
     args = parser.parse_args(argv)
     if extension:
         result=extension.route(ROOT,args)
         if result is not None:return result
     if args.command=='current':
         emit(current(ROOT));return 0
+    if args.command=='maa-update':
+        from maa_update_brief_v1 import preview
+        info=preview(ROOT,args.task)
+        if args.channel and info.get('version'):
+            from maa_release_delta_v1 import requested
+            info['comparison']=requested(ROOT/'outputs',info['version'],args.channel)
+        emit(info);return 0
+    if args.command=='axis':
+        from task_axis_v1 import view,request
+        import re
+        if not re.fullmatch(r'daily-[A-Za-z0-9_-]{1,112}',args.run_id):
+            raise ValueError('须用目标日常原编号')
+        base=extension.verified_target(ROOT,'daily')[0] if extension else ROOT
+        folder=base/'outputs/daily_cooperation'/args.run_id
+        path=folder/'task_axis.json'
+        if not path.is_file() or path.resolve()!=path:raise ValueError('原主轴不存在，不重开')
+        row=view(path)
+        if not row or row.get('run_id')!=args.run_id:raise ValueError('原主轴身份不符')
+        if args.action:
+            if args.revision is None or not args.request_id or not args.source:
+                raise ValueError('需要当前修订、原指令编号和来源')
+            ack=request(path,args.run_id,args.revision,args.request_id,args.action,args.target,source=args.source)
+            row=dict(run_id=args.run_id,request_id=args.request_id,ack=ack,completion_claimed=False)
+        emit(row);return 0
+    if args.command=='locate':
+        if not (ROOT/setup.BINDING).is_file():return first_use(args.task)
+        from receiver_gui_location_v1 import locate
+        data,_,_=setup.configured(root=ROOT)
+        with setup.environment(data,ROOT,operations=(),launch=False):
+            result=locate(args.task)
+        emit(result)
+        return 0 if result.get('location_confirmed') is True else 2
     if args.command=='preferences':
         if not (ROOT/setup.BINDING).is_file():return first_use('preferences')
         from receiver_habits_v2 import command,stage_card
@@ -497,7 +544,9 @@ def main(argv=None):
             active=setup.read(ROOT/'runtime_state/public_receiver_owner.json')
             if active.get('run_id')!=receipt.get('run_id') or output_path(active['output'])!=out:
                 raise ValueError('归属变化，不续跑')
-            emit(submit(out,dict(action='resume_remaining')));return 0
+            command=dict(action='resume_remaining')
+            if args.request_id is not None:command['request_id']=args.request_id
+            emit(submit(out,command));return 0
         emit(dict(advice,goal=receipt.get('goal'),error=receipt.get('error'),cleanup_verified=receipt.get('cleanup_verified')))
         return 0
     if args.command == 'sequence':
@@ -514,15 +563,22 @@ def main(argv=None):
                                  operations=[r['task'] for r in rows]) as execute:
                 return int(execute() or 0)
     from receiver_session_v1 import submit
+    def send(command):
+        if args.request_id is not None:
+            if command.get('request_id',args.request_id)!=args.request_id:raise ValueError('指令编号冲突')
+            command=dict(command,request_id=args.request_id)
+        emit(submit(out,command))
     if args.command == 'continue':
-        emit(submit(out, dict(action='goal', goal=args.task, inputs=player_inputs(args))))
+        send(dict(action='goal', goal=args.task, inputs=player_inputs(args)))
     elif args.command == 'action':
-        emit(submit(out, setup.read(args.json)))
+        send(setup.read(args.json))
     elif args.command == 'append':
-        emit(submit(out, dict(action='run', steps=setup.read(args.plan))))
+        send(dict(action='run', steps=setup.read(args.plan)))
     elif args.command == 'finish':
-        emit(submit(out, dict(action='finish', collection_key=args.collection_key) if args.collection_key
-                        else dict(action='finish_goal')))
+        command=(dict(action='finish', collection_key=args.collection_key) if args.collection_key
+                 else dict(action='finish_goal'))
+        if args.source_run_id:command['source_daily_run_id']=args.source_run_id
+        send(command)
     return 0
 
 

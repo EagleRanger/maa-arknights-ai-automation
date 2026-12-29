@@ -61,3 +61,19 @@ def test_known_roi_uses_selected_recognizer_without_detection(tmp_path):
     app=SimpleNamespace(_ocr_engine=engine)
     assert m.line_items(app,p,(0,622,320,672))==[('ID:12345678',160,647)]
     assert engine.text_recognizer.call_args.args[0][0].shape[:2]==(100,640)
+
+
+def test_shortcut_overlay_is_never_home_on_second_observation():
+    """Both early state reuse and the ordinary fallback must reject the overlay."""
+    from poll_frames_v1 import boundary as frames
+    layers=[('首页',139,364),('终端',790,164),('基建',1003,154),('采购中心',560,171),('档案',1480,166)]
+    app=runtime()
+    app.shot=Mock(return_value='same')
+    app.ocr=Mock(return_value=HOME+layers)
+    app.get_state=lambda:'main_menu' if app.ocr(app.shot('state')) else 'unknown'
+    original=app.goto_main_menu=Mock(return_value=False)
+    with frames(app),m.boundary(app):
+        assert app.goto_main_menu() is False
+    original.assert_called_once()
+    assert not m.navigation_home(HOME+layers)
+    assert m.navigation_home(HOME+[('首页',768,864)])

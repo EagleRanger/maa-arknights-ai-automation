@@ -252,3 +252,147 @@ def test_zero_store_exit_never_uses_purchase(tmp_path,monkeypatch,case):
     expected=[] if case in ('nonzero','busy') else [(330,55)]
     if case in ('ok','overlay'):expected.append((108,339))
     assert [c.args for c in app.tap.call_args_list]==expected
+
+
+@pytest.mark.parametrize('value,limit',[(0,88),(326,210),(450,210),(301,256),(260,260),(1012,160)])
+def test_recovered_home_and_receipt_read_the_same_live_limit(value,limit,tmp_path):
+    from PIL import Image
+    import daily_stamina_overcap_v1 as over
+    import daily_stamina_live_ocr_v1 as live
+    import daily_stamina_terminal_digits_v1 as digits
+    from daily_run_accounting_v1 import balance_lines
+    page=['terminal']
+    frames=[]
+    def shot(name):
+        p=tmp_path/(str(len(frames))+'.png')
+        frames.append(str(p))
+        Image.new('RGB',(960,540)).save(p)
+        return str(p)
+    def ocr(_):
+        if page[0]=='terminal':return [('0/1800',900,102),('合成玉',804,104)]
+        return [(str(value),601,132),('理智／'+str(limit),623,185),('2026/12/28',670,24)]
+    def home():
+        page[0]='home'
+        return True
+    original=Mock(side_effect=AssertionError('legacy bounds reached'))
+    port=NS(_RUN_SUMMARY={},shot=shot,ocr=ocr,log=Mock(),wait=Mock(),
+           get_stamina=original,_capture_stamina_observation=original,
+           _run_full_event_steps=Mock(),goto_main_menu=Mock(side_effect=home),
+           _maa_task_queue_running=lambda:False)
+    with farm.boundary(port):
+        live.install(port);over.install(port);digits.install(port)
+        assert port.get_stamina()==value
+        port.goto_main_menu.assert_called_once()
+        assert len(frames)==2
+        rec=port._capture_stamina_observation('final')
+        assert rec['verified'] and (rec['value'],rec['max'])==(value,limit)
+        assert rec['evidence']==frames[-1] and len(frames)==4
+        report={'stamina_validation':{'start':rec,'final':rec}}
+        assert f"{value}/{limit}" in balance_lines(report)[0]
+    assert port.get_stamina is original and port._capture_stamina_observation is original
+    original.assert_not_called()
+
+
+@pytest.mark.parametrize('extra',[
+    [('首页',190,350)], [('确认购买',950,610)], [('理智/240',1280,370)],
+    [('75',1222,255)], [('恢复理智',960,321)]])
+def test_no_assumed_cap_or_balance_under_overlay(extra):
+    rows=[('450',1200,267),('理智/180',1244,370)]
+    assert sanity.labelled(rows+extra,1920,1080) is None
+
+
+def test_keep_current_balance_distinct_from_jade_and_cost():
+    rows=[('每周报酬合成玉',1430,660),('1800/1800',1630,653),('开始行动',1665,938),('-25',1775,950)]
+    assert sanity.labelled(rows,1920,1080) is None
+    assert sanity.labelled([('326/210',1760,55)]+rows,1920,1080)==(326,210)
+    assert sanity.labelled([('326/210',1760,55)],1920,1080) is None
+    assert sanity.labelled([('326',1220,266),('理智/0',1200,380)],1920,1080) is None
+
+
+def test_two_distinct_limits_not_one_receipt_and_busy_never_navigates(tmp_path):
+    from PIL import Image
+    p=tmp_path/'image.png'
+    Image.new('RGB',(1920,1080)).save(p)
+    caps=iter((140,190,140))
+    app=NS(_RUN_SUMMARY={},get_stamina=Mock(),_capture_stamina_observation=Mock(),log=Mock(),wait=Mock(),
+           goto_main_menu=Mock(),_maa_task_queue_running=lambda:True,shot=lambda name:str(p),
+           ocr=lambda path:[('52',1222,277),(f'理智/{next(caps)}',1223,375)])
+    with sanity.boundary(app):
+        result=app._capture_stamina_observation('start')
+    assert not result['verified'] and result['value'] is None
+    app.goto_main_menu.assert_not_called()
+
+
+def test_event_checkpoint_uses_live_limit_and_keeps_leading_digit_protection():
+    def validate(anchor,stock,cap):
+        farm=dict(sanity_remaining=anchor,updated_at=datetime.now().isoformat(),game_day='today')
+        app=NS(get_active_event=lambda now:{'name':'x'},log=Mock(),_game_day_key=lambda now:'today',
+               _load_event_progress=lambda:{'events':{'x':{'farm':farm}}})
+        return sanity._checked(app,stock,cap)
+    assert validate(14,114,175)==14
+    assert validate(14,130,175) is None
+    assert validate(277,278,320)==278
+    assert validate(50,326,150)==326
+
+
+def _native(kind, *, task=7, pid=41, uuid='same', **fields):
+    payload=dict(taskchain='Fight',taskid=task,uuid=uuid,**fields)
+    return f'[2026-01-01 12:00:00][INF][Px{pid}] x append_callback | {kind} '+json.dumps(payload)
+
+
+@pytest.mark.parametrize('fault', ['none','other_error','wrong_pid','wrong_id','uuid_change','decline',
+                                      'stop','error','changed_limit','stale','no_progress','late','unconfirmed','partial'])
+def test_weekly_recovery_needs_direct_current_fight_proof(fault):
+    from terminal_affairs_v1 import weekly_chain
+    start=_native('TaskChainStart')
+    name=_native('SubTaskError',first=['LastBattleStageName'],subtask='ProcessTask')
+    def drop(n,cap=1800,**fields):
+        return _native('SubTaskExtraInfo',what='StageDrops',details=dict(annihilation_weekly_process=[n,cap]),**fields)
+    confirm=_native('TaskChainCompleted')
+    log=[start,name,drop(370),drop(1800),confirm]
+    if fault=='wrong_pid':log[3]=drop(1800,pid=99)
+    if fault=='wrong_id':log[3]=drop(1800,task=6)
+    if fault=='uuid_change':log[3]=drop(1800,uuid='other')
+    if fault=='decline':log.insert(-1,drop(200))
+    if fault=='stop':log[-1]=_native('TaskChainStopped')
+    if fault=='error':log[-1]=_native('TaskChainError')
+    if fault=='other_error':log.insert(-1,_native('SubTaskError',first=['BattleStartPre']))
+    if fault=='changed_limit':log[3]=drop(1900,1900)
+    if fault=='stale':log.extend([start,name,confirm])
+    if fault=='no_progress':log=[start,name,confirm]
+    if fault=='late':log=[start,drop(1800),name,confirm]
+    if fault=='unconfirmed':log.pop()
+    if fault=='partial':log[3]=drop(740)
+    pair,details=weekly_chain('\n'.join(log))
+    assert details['probe_recovered'] is (fault=='none')
+    if fault=='none':assert pair==(1800,1800)
+    if fault in ('stop','error','changed_limit','stale','no_progress','decline'):assert pair is None
+    if fault in ('wrong_id','wrong_pid','uuid_change'):assert pair==(370,1800)
+    if fault=='partial':assert pair==(740,1800)
+
+
+def test_parse_split_limit_without_reusing_dates_or_rewards():
+    assert sanity.labelled([('３２６',1210,264),('理智',1210,368),('／１８０',1260,371)],1920,1080)==(326,180)
+    assert sanity.labelled([('326',1210,264),('理智',1210,368),('/180',1260,411)],1920,1080) is None
+    assert not sanity.header_ratios([('合成玉',1570,41),('1800/1800',1740,45)])
+
+
+@pytest.mark.parametrize('second,expected',[('77',77),('78',None)])
+def test_home_digits_when_limit_changes(tmp_path,monkeypatch,second,expected):
+    from PIL import Image
+    import ocr_tolerance_v1
+    path=tmp_path/'skin.png'
+    Image.new('RGB',(1920,1080)).save(path)
+    rows=[('理智/128',1223,369),('终端',1456,220),('任务',1294,888),
+          ('仓库',1710,902),('基建',1510,882),('公开招募',1460,693)]
+    app=NS(_RUN_SUMMARY={},shot=Mock(return_value=str(path)),ocr=lambda _:rows,
+           get_stamina=lambda:None,log=Mock(),_ocr_engine=NS(text_recognizer=Mock()))
+    replay=Mock(side_effect=[[('77',1210,261)],[(second,1210,261)]])
+    monkeypatch.setattr(ocr_tolerance_v1,'line_items',replay)
+    with sanity.boundary(app):
+        assert app.get_stamina()==expected
+        app.shot.assert_called_once()
+        app._DAILY_ENVIRONMENT_READY=False
+        assert app.get_stamina() is None
+        app.shot.assert_called_once()
+

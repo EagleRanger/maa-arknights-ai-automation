@@ -92,18 +92,43 @@ def drain(app,event,worker,*,audit=None):
         app.log(f'[理智收口] {stage}：{reason}，不把剩余理智记为耗尽','WARN')
         return False
     if not allowed(app,event):return stop('任务范围或现场未确认')
-    on_detail=detail_balance(app,event,stage,True)
-    if on_detail is None:
-        balance=read_balance(app,'activity_funded_before')
-    else:
-        ratio,paths=on_detail
-        balance,limit=ratio or (None,None)
-        app._RUN_SUMMARY.setdefault('stamina_observations',{})['activity_funded_before']=dict(
-            phase='activity_funded_before',value=balance,max=limit,verified=balance is not None,
+    def opening_balance(tag):
+        result=detail_balance(app,event,stage,True)
+        if result is None:return read_balance(app,tag)
+        ratio,paths=result
+        value,limit=ratio or (None,None)
+        app._RUN_SUMMARY.setdefault('stamina_observations',{})[tag]=dict(
+            phase=tag,value=value,max=limit,verified=value is not None,
             source='current_target_detail',evidence=paths[-1],samples_evidence=paths)
-        if balance is None:return stop('目标详情理智读数不一致，保留现场，未发起作战')
+        return value
+    balance=opening_balance('activity_funded_before')
+    if balance is None:return stop('目标详情理智读数不一致，保留现场，未发起作战')
     nondecreasing=False
     while balance is not None:
+        # A budget is not tied to the old map after a player changes priority.
+        # Only at a returned batch boundary, re-use the normal, verified chooser.
+        boundary=getattr(app,'_axis_material_change',None)
+        change=boundary() if callable(boundary) else {}
+        if isinstance(change,dict) and change.get('status')=='requested' and balance>0:
+            if not allowed(app,event):return stop('改令后原授权、账号或队列已变化')
+            if audit:
+                from activity_phase_v1 import due
+                if due(event) or (event.get('phase_plan') or {}).get('unresolved_notice'):
+                    return audit.hold('活动阶段已变化，先核新增关卡')
+            if (app.goto_main_menu() is not True or
+                    app._configure_new_event_farm_from_live_inventory(event) is not True):
+                return stop('新材料目标未确认，未重投旧关')
+            fresh=target(app._RUN_SUMMARY)
+            current=boundary()
+            if (not fresh or current.get('id')!=change['id'] or current.get('status')!='selected'
+                    or fresh.get('stage')!=event.get('farm_stage') or fresh.get('stage')!=current.get('stage')
+                    or str(fresh.get('drop_id'))!=change.get('drop_id') or not allowed(app,event)):
+                return stop('材料目标或期次已变化，请沿原任务复核')
+            stage,cost=fresh['stage'],fresh['cost']
+            record.update(stage=stage,unit_cost=cost)
+            record.setdefault('priority_changes',[]).append(dict(request=change['id'],stage=stage,after_batches=len(record['batches'])))
+            balance=opening_balance('activity_funded_retarget')
+            if balance is None:return stop('更换材料后理智未确认')
         record['last_balance']=balance
         if balance<cost:
             record.update(status='below_unit_cost',final_balance=balance)
@@ -115,7 +140,7 @@ def drain(app,event,worker,*,audit=None):
         requested=min(99,balance//cost)
         needed=audit.report.get('count_remaining',0) if audit else 0
         if needed:requested=min(requested,needed)
-        entry=dict(before=balance,requested=requested)
+        entry=dict(before=balance,requested=requested,stage=stage,unit_cost=cost)
         record['batches'].append(entry)
         previous=app._RUN_SUMMARY['event'].get('farm')
         if previous and 'preceding_farm' not in record:record['preceding_farm']=deepcopy(previous)
@@ -143,8 +168,16 @@ def drain(app,event,worker,*,audit=None):
             # Already-credited refills can arrive during a queue. Never click
             # a restore dialog ourselves or infer the source of added sanity.
             fresh=read_balance(app,'activity_funded_recheck_'+str(len(record['batches'])))
-            if nondecreasing or fresh!=after:return stop('连续结算与余额变化不符')
-            entry['higher_balance_rechecked']=True
+            entry['balance_recheck']=fresh
+            if fresh is not None and fresh<balance:
+                # The first frame was late. Use the new verified pair only.
+                entry.update(delayed_balance=after,after=fresh)
+                after=fresh
+            elif fresh is None or fresh==balance or fresh!=after or nondecreasing:
+                # Re-reading the pre-fight value is not a refill receipt.
+                return stop('连续结算与余额变化不符')
+            else:
+                entry['higher_balance_rechecked']=True
         nondecreasing=after>=balance
         balance=after
     return stop('当前理智读数未核实')
@@ -271,16 +304,11 @@ def boundary(app):
                         return True
                 return claim(ev)
             shared.enter_context(patch.object(app,'claim_event_task_rewards',claim_once))
+        from terminal_affairs_v1 import weekly_feedback
+        shared.enter_context(weekly_feedback(app))
         shared.enter_context(sanity_format(app))
         shared.enter_context(patch.object(app,'_run_full_event_steps',full))
         shared.enter_context(patch.object(farming,'farm',selected))
-        # A selected module replaces the legacy main which normally installs
-        # this validated reader. Install at their common business seam too.
-        reader=getattr(app,'get_stamina',None)
-        if callable(reader) and getattr(reader,'_terminal_digits_v1',False) is not True:
-            from daily_stamina_terminal_digits_v1 import install
-            shared.enter_context(patch.object(app,'get_stamina',reader))
-            install(app)
         tail=getattr(app,'_run_full_final_daily_step',None)
         if tail is None:
             yield

@@ -224,12 +224,13 @@ def exercise(root,m,case):
         assert app._RUN_SUMMARY['event_toolbox_tail']['status']=='effect_verified'
 
 
-@pytest.mark.parametrize('case',['paid','wrong_lock','wrong_goods','wrong_balance','wrong_price','no_award'])
+@pytest.mark.parametrize('case',['paid','after_side','pending_side','wrong_lock','wrong_goods','wrong_balance','wrong_price','no_award'])
 def test_recovery_uses_original_frames_only(tmp_path,monkeypatch,case):
     import event_map_reuse_v1
     monkeypatch.setattr(event_map_reuse_v1,'standard_frame',lambda _:True)
     run='daily-offline'
-    d=tmp_path/'outputs/daily_event_extras'/run/'step-0'
+    i=int(case in ('after_side','pending_side'))
+    d=tmp_path/'outputs/daily_event_extras'/run/f'step-{i}'
     task=dict(id='SS@Store@Begin',kind='event_store',finite_only=True,
         identity=dict(name='商店',currency='测试币',closes=(datetime.now(box.CN)+timedelta(days=1)).isoformat()))
     pick=dict(item_id='30083',name='轻锰矿',quantity=1,price=30,total=30,before=31)
@@ -237,8 +238,10 @@ def test_recovery_uses_original_frames_only(tmp_path,monkeypatch,case):
     action=dict(kind='infinite_material',run_id=run,node=task['id'],currency='测试币',orders=[],
         pending=dict(pick,quote=str(q)),status='submission_unknown',submitted=None)
     path=d.parent/'plan.json'
-    atomic_json(path,dict(run_id=run,event='活动',account_scope='test',backend='MAA.exe',tasks=[task],
-        results=[dict(action,id=task['id'],submitted=True,status='needs_review')]))
+    sides=[dict(kind='side',id='mini')] if i else []
+    earlier=[dict(id='mini',status='pending' if case=='pending_side' else 'verified_skip')] if i else []
+    atomic_json(path,dict(run_id=run,event='活动',account_scope='test',backend='MAA.exe',tasks=sides+[task],
+        results=earlier+[dict(action,id=task['id'],submitted=True,status='needs_review')]))
     atomic_json(d/'selection_0_30083.json',pick)
     atomic_json(d/'action.json',action)
     lock=store_lock(d)[0]
@@ -251,14 +254,15 @@ def test_recovery_uses_original_frames_only(tmp_path,monkeypatch,case):
     def engine(f):
         from pathlib import Path
         return [([(x,y)]*4,t,1) for t,x,y in frames[Path(f)]],0
-    if case!='paid':
+    if case not in ('paid','after_side'):
         with pytest.raises(ValueError):pool.reconcile_pending(d,engine,apply=True)
         assert lock.exists() and read_message(d/'action.json')==action
         return
     assert pool.reconcile_pending(d,engine)['verified_effect']['after']==1
     assert lock.exists() and not (d/'payment_resolution.json').exists()
     pool.reconcile_pending(d,engine,apply=True)
-    assert not lock.exists() and pool.payment(path,0)['items'][0]['unit_cost']==30
+    assert not lock.exists() and pool.payment(path,i)['items'][0]['unit_cost']==30
+    assert read_message(path)['results'][:i]==earlier
     with pytest.raises(ValueError):pool.reconcile_pending(d,engine,apply=True)
     from executor_turn_end_v1 import folder,settled
     from daily_post_run_review_v1 import store_reconciled

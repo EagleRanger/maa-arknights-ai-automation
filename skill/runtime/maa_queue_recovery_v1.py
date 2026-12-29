@@ -39,16 +39,28 @@ def boundary(app, **kwargs):
         submit = app.run_maa_daily_tasks
         def start(enabled_tasks=None):
             settle = getattr(app, '_maa_daily_settle_initial_update', None)
-            if callable(settle):
+            if callable(settle) and not getattr(app,'_maa_initial_update_pending',lambda:True)():
+                from maa_update_brief_v1 import observe,publish
+                observe(app,tasks=enabled_tasks)
+                publish(app)
+            if callable(settle) and getattr(app,'_maa_initial_update_pending',lambda:True)():
                 # Parent has not started a queue: this is the initial update
                 # window. Subsequent reloads never reopen that window.
                 if not app._maa_process_exists():
                     app._launch_maa_for_background_control()
                     app.wait(3)
-            ready = not callable(settle) or settle() is not False
+                if settle() is False:
+                    held[0]=True
+                    app._RUN_SUMMARY['maa_queue_recovery']=dict(status='waiting_for_ai',
+                        requested_tasks=sorted(enabled_tasks or ()),reason='update_restart_unverified',
+                        retry_scope='same_unstarted_queue_only',automatic_cleanup=False)
+                    wait=getattr(app,'_startup_ai_wait',None)
+                    if not callable(wait):raise RuntimeError('MAA更新重启未核实，保留现场；原队列尚未提交')
+                    wait('maa_queue_start_failed_preserve_scene',lambda:readiness(app))
+                    if settle() is False:raise RuntimeError('更新后的原队列仍未就绪，禁止提交')
+                    held[0]=False
             while True:
-                result = submit(enabled_tasks=enabled_tasks) if ready else False
-                ready = True  # the next attempt is gated by the original window recheck below
+                result = submit(enabled_tasks=enabled_tasks)
                 if result is True:
                     held[0] = False
                     return True

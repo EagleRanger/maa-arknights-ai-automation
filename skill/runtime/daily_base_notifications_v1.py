@@ -32,6 +32,8 @@ def actions(items):
 
 def collect(app,claim_tasks=False):
     row=dict(complete=False,new_queues=0,operator_assignment_taps=0,drone_taps=0,steps=[])
+    continuation=getattr(app,'_base_panel_continuation',None)
+    owner=getattr(app,'_RUN_MUTEX_HANDLE',None)
     app._RUN_SUMMARY['base_notification_cleanup']=row
     if app._maa_task_queue_running() is not False:row['reason']='queue_not_idle';return row
     from base_todo_signal_v1 import observe_home
@@ -91,8 +93,20 @@ def collect(app,claim_tasks=False):
     # MAA's documented blank exit region; only after this known panel.
     if app._maa_task_queue_running() is not False:
         row.update(complete=False,reason='queue_not_idle');return row
+    if callable(continuation) and (not owner or owner!=getattr(app,'_RUN_MUTEX_HANDLE',None)):
+        row.update(complete=False,home_verified=False,reason='base_owner_changed')
+        return row
     if not row.get('panel_closed'):
         app.tap(412,187);app.wait(2)
+    home=continuation(row) if callable(continuation) else None
+    # None means no hand-off. Otherwise the visit already owned the return.
+    if home is not None:
+        row.update(home_verified=home is True,complete=row['complete'] and home is True)
+        return row
+    if callable(continuation) and (owner!=getattr(app,'_RUN_MUTEX_HANDLE',None)
+                                   or app._maa_task_queue_running() is not False):
+        row.update(complete=False,home_verified=False,reason='base_return_not_owned')
+        return row
     row['home_verified']=app.goto_main_menu() is True
     if not row['home_verified'] and app._maa_task_queue_running() is False:
         from daily_home_state_v1 import home_anchors

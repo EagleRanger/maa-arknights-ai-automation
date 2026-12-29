@@ -44,6 +44,10 @@ def observe_frame(items, screenshot, *, width, height, observed_at, historical=F
             "observed_at": observed_at, "screenshot": str(screenshot),
             "historical_replay": historical, "six_rooms_verified": False,
             "game_inputs": 0, "sanity_spent": 0}
+    if (width,height)==(1920,1080):
+        from .room_facts import facility_evidence
+        data=facility_evidence(data,items)
+        product=data.get('current_product')
     verified = product is not None
     return Result("succeeded" if verified else "partial",
                   f"已识别{facility}{room}" + (f"，当前产品{product}" if verified else "，当前设置仍待核验"),

@@ -45,6 +45,10 @@ def brief(output, run_id, state, alive=process_alive):
     closed = bool(state.get('finished_at'))
     running = alive(state.get('controller_pid'))
     return dict(run_id=run_id, status=state.get('status'), finished_at=state.get('finished_at'),
+        **({'instruction':coop['next_check']} if coop.get('next_check') and state.get('status')=='waiting_for_ai'
+           and state.get('run_id')==run_id and running is True else {}),
+        **({'maa_update':coop['maa_update']} if coop.get('maa_update') and state.get('status')=='waiting_for_ai'
+           and state.get('run_id')==run_id and running is True else {}),
         controller_pid=state.get('controller_pid'), controller_alive=running,
         event_id=coop.get('event_id'), phase=coop.get('phase'), created_at=event.get('created_at'),
         reason=(coop.get('failure') or {}).get('reason'), event_path=coop.get('event_path'),

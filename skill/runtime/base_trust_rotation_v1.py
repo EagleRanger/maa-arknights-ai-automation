@@ -178,9 +178,31 @@ class Rotation:
         self.save()
 
     def overview(self):
+        if any(word in str(t) for t,x,y in self.rows for word in (
+                '待办事项','点击全部','网络连接','确认','是否','获得物资','离开罗德岛','取消')):
+            raise Unclear('overlay on base overview')
         unique(self.rows,'进驻总览',lambda x,y:x<400)
         unique(self.rows,'建造模式',lambda x,y:x<400)
         unique(self.rows,'OFF',lambda x,y:x<400)
+
+    def control_center(self):
+        # During zoom the room moves down into the space between the two
+        # fixed left labels. Only this compact layout needs a second frame.
+        previous=None
+        for attempt in range(3):
+            if attempt:
+                self.read()
+                self.overview()
+            if any(k in str(t) for t,_,_ in self.rows for k in ('确认','是否','获得物资','离开罗德岛','取消')):
+                raise Unclear('overlay on base overview')
+            point=unique(self.rows,'控制中枢',lambda x,y:105<y<290)
+            header=unique(self.rows,'进驻总览',lambda x,y:x<400)
+            mode=unique(self.rows,'建造模式',lambda x,y:x<400)
+            if (point[1]<(header[1]+mode[1])/2 or
+                    previous and max(abs(a-b) for a,b in zip(previous,point))<=5):
+                return point
+            previous=point
+        raise Unclear('control center still moving')
 
     def grid(self):
         for n in range(5):
@@ -234,9 +256,13 @@ class DailyPort:
     def __init__(self,app):
         self.app=app
         self.index=0
+        self.owner=app._RUN_MUTEX_HANDLE
+        self.summary=getattr(app,'_RUN_SUMMARY',None)
 
     def ready(self):
-        if not self.app._RUN_MUTEX_HANDLE or self.app._maa_task_queue_running() is not False:
+        if (not self.owner or self.app._RUN_MUTEX_HANDLE!=self.owner
+                or getattr(self.app,'_RUN_SUMMARY',None) is not self.summary
+                or self.app._maa_task_queue_running() is not False):
             raise Unclear('base input not owned')
 
     def current(self):
@@ -258,28 +284,36 @@ class DailyPort:
         self.app.wait(1.65)
 
 
+def _check_account(app,expected,frame,rows):
+    from account_progress_v1 import uid_from_items
+    from daily_home_state_v1 import home_anchors
+    from navigation_text_v1 import crop_read
+    if not expected or app.PKG!=expected['client'] or not home_anchors(rows):
+        raise Unclear('home required')
+    uid=uid_from_items(rows) or uid_from_items(crop_read(app,frame,(12,610,320,675),scale=3))
+    if not uid or str(uid)!=str(expected['uid']):
+        raise Unclear('account changed')
+
 def from_home(run,app,expected,slots=None):
+    return _rotate(run,app,expected,slots,enter=True)
+
+
+def _rotate(run,app,expected,slots,*,enter):
     # An explicit assignment scope never falls back to the whole base.
     roles=dict(zip(('chief','B1','B2','B3','B4'),SLOTS))
     if slots is None:slots=['rooms',*roles]
     if not slots or not set(slots)<={'rooms',*roles}:
         raise Unclear('unknown trust assignment scope')
     keys=[name for role,name in roles.items() if role in slots]
-    from account_progress_v1 import uid_from_items
-    from daily_home_state_v1 import home_anchors
-    from navigation_text_v1 import crop_read
-    rows=run.read()
-    if not expected or app.PKG!=expected['client'] or not home_anchors(rows):
-        raise Unclear('home required')
-    uid=uid_from_items(rows) or uid_from_items(crop_read(app,run.frame,(12,610,320,675),scale=3))
-    if not uid or str(uid)!=str(expected['uid']):
-        raise Unclear('account changed')
-    run.tap(unique(rows,'基建'))
-    if not any('进驻总览' in t for t,*_ in run.rows):
-        run.act('observe')
+    if enter:
+        rows=run.read()
+        _check_account(app,expected,run.frame,rows)
+        run.tap(unique(rows,'基建'))
+        if not any('进驻总览' in t for t,*_ in run.rows):
+            run.act('observe')
     run.overview()
     if keys:
-        run.tap(unique(run.rows,'控制中枢',lambda x,y:105<y<290))
+        run.tap(run.control_center())
         unique(run.rows,'控制中枢',lambda x,y:y<130)
         run.tap(unique(run.rows,'基建副手',lambda x,y:x<250))
         run.rotate_deputies(keys)
@@ -293,22 +327,111 @@ def from_home(run,app,expected,slots=None):
     if 'rooms' in slots:
         run.rotate_rooms()
 
+
+def collect_with_visit(collector,app,claim_tasks,directory,*,expected,slots=None):
+    """One notification visit. No change to policy on a missing or unsafe hand-off."""
+    from unittest.mock import patch
+    import navigation_routes_v1 as routes
+    lock=getattr(app,'_RUN_MUTEX_HANDLE',None)
+    summary=app._RUN_SUMMARY
+    checked_badge=None
+    tap=getattr(app,'tap',None)
+    def guarded_tap(*args,**kwargs):
+        nonlocal checked_badge
+        row=summary.get('base_notification_cleanup') or {}
+        badge=row.get('base_badge')
+        if badge and checked_badge is not badge:
+            images=badge.get('evidence') or []
+            if not images:
+                raise Unclear('missing base entry observation')
+            # Initial UID is checked once on the exact entry just observed.
+            _check_account(app,expected,images[-1],app.ocr(images[-1]))
+            checked_badge=badge
+        if (app._RUN_MUTEX_HANDLE!=lock or app._RUN_SUMMARY is not summary
+                or app._maa_task_queue_running() is not False):
+            # drain_panel records its intent before calling tap. Mark only
+            # this unissued tap; never clear an earlier unsettled submission.
+            pending=row.get('pending_panel_action') or {}
+            step=(row.get('steps') or [{}])[-1]
+            action=(step.get('actions') or [()])[0]
+            if (pending and pending.get('before')==step.get('evidence') and len(action)==3
+                    and tuple(action[1:])==args and pending.get('label')==action[0]):
+                row['unsubmitted_panel_action']=row.pop('pending_panel_action')
+                step.update(planned=step['actions'],actions=[],submitted=False)
+            raise Unclear('base input no longer owned')
+        return tap(*args,**kwargs)
+
+    def on_overview(row):
+        badge=row.get('base_badge') or {}
+        images=badge.get('evidence') or []
+        if (not lock or app._RUN_MUTEX_HANDLE!=lock or app._RUN_SUMMARY is not summary
+                or row is not summary.get('base_notification_cleanup')
+                or badge.get('status')!='pending' or not images
+                or row.get('complete') is not True or row.get('pending_panel_action')
+                or row.get('one_click_collectables_cleared') is not True
+                or 'base_trust_rotation' in summary
+                or (summary.get('base_333') or {}).get('status')!='applied_verified'):
+            return None
+        # Verify the home frame from this very entry, not an account cache.
+        # The next screenshot must still be the idle base after the panel.
+        try:
+            port=DailyPort(app)
+            port.ready()
+            if checked_badge is not badge:return None
+            if (Path(directory)/'trust-rotation.json').exists():return None
+            run=Rotation(port,directory)
+            run.read()
+            run.overview()
+            if app._RUN_MUTEX_HANDLE!=lock:return None
+            port.ready()
+        except (Unclear,ValueError,TypeError,KeyError,OSError,RuntimeError,AttributeError):
+            routes.record(app,'base_trust','fallback','account_or_overview_not_confirmed')
+            return None
+        row['trust_entry']='same_base'
+        row['trust_overview']=str(run.frame)
+        returned=_complete(run,app,row,directory,expected,slots)
+        info=summary.get('base_trust_rotation') or {}
+        status='verified' if returned and info.get('status')=='verified' else 'held'
+        routes.record(app,'base_trust',status,'notification_to_overview')
+        return returned
+
+    if (not directory or not expected or not expected.get('uid') or not callable(tap)
+            or getattr(app,'_evening_free_panel',False) or not lock):
+        return collector(app,claim_tasks)
+    try:
+        with patch.object(app,'tap',guarded_tap):
+            if not routes.enabled(app,'base_trust'):return collector(app,claim_tasks)
+            with patch.object(app,'_base_panel_continuation',on_overview,create=True):
+                return collector(app,claim_tasks)
+    except Unclear as exc:
+        record=summary.setdefault('base_notification_cleanup',{})
+        record.update(complete=False,reason=str(exc))
+        return record
+
+
 def after_collect(app, row, directory, *, expected, slots=None):
     """One local full-run tail only. Never repeat a completed or pending assignment."""
     summary=app._RUN_SUMMARY
     if ('base_trust_rotation' in summary or row.get('complete') is not True
+            or row.get('pending_panel_action') or getattr(app,'_evening_free_panel',False)
             or row.get('home_verified') is not True or not row.get('one_click_collectables_cleared')
             or (summary.get('base_333') or {}).get('status')!='applied_verified'):
         return
+    _complete(None,app,row,directory,expected,slots)
+
+
+def _complete(run,app,row,directory,expected,slots):
+    summary=app._RUN_SUMMARY
+    enter=run is None
     info=summary['base_trust_rotation']={'status':'checking','changes':0}
     path=Path(directory)/'trust-rotation.json'
     if path.exists():
         info.update(status='readback_only',receipt=str(path))
         return
-    run=None
+    info['entry']='home' if enter else 'same_base'
     try:
-        run=Rotation(DailyPort(app),directory)
-        from_home(run,app,expected,slots)
+        if enter:run=Rotation(DailyPort(app),directory)
+        _rotate(run,app,expected,slots,enter=enter)
         info['status']='verified' if None not in run.result['observed'].values() else 'partial'
     except Exception as exc:
         info.update(status='needs_review',reason=str(exc))
@@ -326,3 +449,4 @@ def after_collect(app, row, directory, *, expected, slots=None):
             run.result['outcome']=info
             run.save()
         app.log(f"[基建信赖] {info['status']}，已核实更换 {info['changes']} 人")
+    return info.get('home_verified') is True

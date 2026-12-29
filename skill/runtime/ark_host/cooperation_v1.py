@@ -14,14 +14,7 @@ from pathlib import Path
 import time
 
 from event_page_guard_v1 import publish_page_attention
-
-
-def atomic_json(path, data):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-    tmp.replace(path)
+from ark_modules.core import atomic_json
 
 
 def read_message(path):
@@ -30,6 +23,15 @@ def read_message(path):
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def new_stop(output, run_id, event_id, consumed):
+    """A new stop for this incident outranks an earlier recheck in progress."""
+    reply=read_message(Path(output)/'ai_response.json')
+    key=reply.get('response_id')
+    return (reply.get('action')=='stop' and reply.get('run_id')==run_id
+            and reply.get('event_id')==event_id and isinstance(key,str)
+            and bool(key) and key not in consumed)
 
 
 class ControlExit(RuntimeError):
@@ -162,9 +164,6 @@ class CooperativeControl:
                     # A pause arriving during another repair wait still applies
                     # to the NEXT round; consuming its id must not discard it.
                     self.pause_pending = True
-                if self.stop_pending and self._idle():
-                    self.exit_reason = 'requested_stop'
-                    raise ControlExit('等待期间收到收口请求')
                 reply = read_message(self.output / 'ai_response.json')
                 key = reply.get('response_id')
                 valid = (reply.get('run_id') == self.run_id
@@ -172,20 +171,33 @@ class CooperativeControl:
                          and isinstance(key, str) and bool(key)
                          and key not in self.used_replies
                          and reply.get('action') in {'recheck', 'stop'})
-                if valid and self._idle():
+                if valid and reply['action']=='stop':
+                    self.stop_pending = True
+                    self.state['cooperation']['last_response_id'] = key
+                if self.stop_pending and self._idle():
+                    self.exit_reason = 'requested_stop'
+                    raise ControlExit('等待期间收到收口请求')
+                if valid and not self.stop_pending and self._idle():
                     self.used_replies.add(key)
                     self.state['cooperation']['last_response_id'] = key
-                    if reply['action'] == 'stop':
-                        self.exit_reason = 'requested_stop'
-                        raise ControlExit('按本次问题回复收口；未完成业务仍保留')
                     try:
                         result = verify()  # Must be a fresh, read-only observation.
                     except Exception as exc:
                         result = {'ok': False, 'reason': f'{type(exc).__name__}: {exc}'}
                     self.check_deadline()
                     self.state['cooperation']['recheck'] = result
+                    # Verification may outlive a user stop or another pause.
+                    latest = self._request()
+                    if ((latest and latest['action']=='stop_at_boundary')
+                            or new_stop(self.output,self.run_id,event['event_id'],self.used_replies)):
+                        self.stop_pending = True
+                        if self._idle():
+                            self.exit_reason = 'requested_stop'
+                            raise ControlExit('复核期间收到收口请求')
+                    elif latest:
+                        self.pause_pending = True
                     # Reply text/AI confidence alone never clears a failed step.
-                    if (result.get('ok') is True and result.get('read_only') is True
+                    if (not self.stop_pending and result.get('ok') is True and result.get('read_only') is True
                             and result.get('evidence') and self._idle()):
                         self.state['status'] = old_status
                         self.state['cooperation']['status'] = 'rechecked_resume_same_step'

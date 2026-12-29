@@ -36,6 +36,8 @@ TASKS = (
     Capability('activity.signin', '当期签到/许愿墙弹层与首页入口处理', 'event_signin_discovery_v6:service',
         notes='通过已有首页导航链处理当前有效活动；不存在的活动跳过'),
     Capability('mainline.stage', '指定主线关卡推进', 'ark_modules.domains.mainline:mainline', ('stage', 'layer', 'max_attempts')),
+    Capability('mainline.inspect', '核对同章可见关卡的标准与磨难详情，不开战', 'receiver_operations_v1:inspect_mainline',
+               ('inspect_stages',), maturity='testing'),
     Capability('resource.farm', '用户明确指定的资源关刷取', 'ark_modules.domains.farming:limited_resource', ('stage', 'times')),
     Capability('periodic.sss', '保全编队、作业和本周期领奖', 'ark_modules.domains.periodic:sss'),
     Capability('sss.formation', '只完成保全20人编队，不开战', 'arknights_daily_runtime_v12:_configure_sss_formation',
@@ -205,6 +207,11 @@ def validate(task, inputs):
         raise ValueError('日常默认组合使用本机配置；特调请使用明确模块计划')
     if task == 'activity.stage' and inputs['layer'] not in ('normal', 'challenge'):
         raise ValueError('活动layer为normal或challenge；EX用对应关卡编号，不猜层次')
+    if task=='mainline.inspect':
+        if set(inputs)!={'inspect_stages'} or not isinstance(inputs['inspect_stages'],list):
+            raise ValueError('主线导航只接收 inspect_stages，不混入战斗参数')
+        from maa_mainline_index_v1 import inspection_chapter
+        inspection_chapter(inputs['inspect_stages'])
     if task == 'mainline.stage' and (inputs['layer'] not in ('normal', 'hard') or
             type(inputs['max_attempts']) is not int or not 1 <= inputs['max_attempts'] <= 5):
         raise ValueError('主线layer为normal/hard，max_attempts为1到5')

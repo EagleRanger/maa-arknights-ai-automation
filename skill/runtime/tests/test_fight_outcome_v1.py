@@ -163,3 +163,75 @@ def test_normal_copilot_only_disables_confirmed_proxy(selected,busy,after_same,a
         assert app.tap.call_count==taps and select.call_count==int(ok)
         app._select_event_stage_mode('A-EX-6','challenge',rows,'',detail_path='before')
         assert app.tap.call_count==taps and select.call_count==int(ok)+1
+
+
+@pytest.mark.parametrize('previous',[False,True])
+@pytest.mark.parametrize('case,expected',[
+    ('clear','completed'),('timeout','result_unknown'),('wait_error','result_unknown'),
+    ('empty','result_unknown'),('wrong','result_unknown'),('loss','failed'),
+    ('stamina','pending_stamina'),('not_started','failed')])
+def test_rerun_ack_survives_restart_and_season_change(tmp_path,case,expected,previous):
+    """Re-enter the real replay worker after a controller returns without a result."""
+    from contextlib import contextmanager
+    import arknights_daily_runtime_v12 as app
+    from funded_activity_v1 import boundary
+    stage='A-EX-6'
+    event=dict(name='example',kind='rerun',start='this-year',replay_stages=[stage],
+               stages=[dict(display=stage)],sanity_costs={stage:15})
+    path=tmp_path/'ledger.json'
+    old=dict(event_start='last-year',stages={'A-EX-5':dict(status='completed',actual_runs=1),
+        stage:dict(status='result_unknown')})
+    if previous:
+        path.write_text(json.dumps({'events':{'example':{'task_replay':old},'other':{'keep':True}}}))
+    @contextmanager
+    def configure(change,*args):
+        change({})
+        yield
+    submit=Mock(return_value=case!='not_started')
+    wait=Mock(return_value=case!='timeout',side_effect=TimeoutError('read') if case=='wait_error' else None)
+    log=queue((0 if case=='loss' else 3,0),code='XX-6' if case=='wrong' else stage)
+    restore=Mock(return_value='stamina' if case=='stamina' else False)
+    with patch.multiple(app,log=Mock(),write_status=Mock(),_RUN_SUMMARY={},
+            _CURRENT_RUN_LAST_STAMINA_BATTLE_AT=None,EVENT_PROGRESS_FILE=str(path),
+            get_active_event=lambda:event,_prepare_event_farm_stage=lambda *a:True,
+            verify_event_navigation_ready=lambda ev:True,_ACTIVE_EXECUTION_PLAN={},
+            reload_maa_after_config_switch=Mock(),_configure_fight=Mock(),
+            _get_current_maa_run_log=lambda:queue() if case in ('empty','stamina') else log,
+            shot=Mock(return_value='empty'),_open_restore_and_consume_expiring_potion_after_zero_fight=restore,
+            temporary_maa_config=configure,run_maa_daily_tasks=submit,
+            wait_maa_complete=wait,_update_event_progress=Mock()):
+        with boundary(app):
+            result=app.mode_event_rerun_tasks(event)
+            assert result==('stamina_exhausted' if case=='stamina' else case=='clear')
+            assert submit.call_count==1
+            data=app._load_event_progress()['events']
+            current=data['example']['task_replay']
+            assert current['event_start']==event['start']
+            assert set(current['stages'])=={stage}
+            assert current['stages'][stage]['status']==expected
+            assert app._RUN_SUMMARY['event']['task_replay']['event_start']==event['start']
+            if previous:
+                assert data['other']=={'keep':True}
+                assert old in data['example']['task_replay_history']
+        if expected in ('completed','result_unknown'):
+            with patch.object(app,'_RUN_SUMMARY',{}),boundary(app):
+                assert app.mode_event_rerun_tasks(event) is (expected=='completed')
+                assert submit.call_count==wait.call_count==1
+
+
+def test_direct_challenge_writes_only_current_season_and_keeps_prior_receipt(tmp_path):
+    import arknights_daily_runtime_v12 as app
+    from datetime import datetime
+    p=tmp_path/'progress.json'
+    key='A-EX-8:challenge'
+    event=dict(name='repeat',start='season-2',kind='rerun',sanity_costs={'A-EX-8':18})
+    prior=dict(event_start='season-1',stages={key:dict(status='deferred',updated_at=datetime.now().isoformat())})
+    p.write_text(json.dumps({'events':{'repeat':{'task_replay':prior}}}))
+    raw=p.read_bytes()
+    with patch.multiple(app,EVENT_PROGRESS_FILE=str(p),_RUN_SUMMARY={},_update_event_progress=Mock()),f.boundary(app):
+        assert not app._event_task_replay_deferred_today(event,key)
+        assert p.read_bytes()==raw
+        app._update_event_task_replay(event,key,'completed','fresh result')
+        assert app._completed_event_task_replays(event)=={key}
+        assert app._RUN_SUMMARY['event']['task_replay']['event_start']==event['start']
+        assert app._load_event_progress()['events']['repeat']['task_replay_history']==[prior]

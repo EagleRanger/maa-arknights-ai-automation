@@ -6,7 +6,12 @@ from unittest.mock import Mock
 import pytest
 
 import maa_window_handle_v3 as win
-import maa_queue_submit_v2 as submit
+from pathlib import Path
+if (Path(__file__).resolve().parents[1]/'run_daily_v175.py').is_file():
+    from run_daily_v175 import load
+    submit=load('maa_queue_submit_v2')
+else:
+    import maa_queue_submit_v2 as submit
 import startup_transition_v1 as startup
 
 

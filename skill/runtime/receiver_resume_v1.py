@@ -6,11 +6,13 @@ import time
 
 def collection_replacements(state):
     """A later verified check can settle only an earlier partial check of the same operation."""
+    from ark_modules.core import batch_disposition,meets_dependency
     later={};resolved={}
     for k,v in reversed(list((state.get('results') or {}).items())):
         d=v.get('data') or {};epoch=d.get('operation_id')
         if v.get('task')!='daily.collect' or not epoch:continue
-        if v.get('status')=='succeeded' and v.get('evidence'):later[epoch]=k
+        if batch_disposition(v)=='reconcile_effect':continue
+        if v.get('status')=='succeeded' and meets_dependency(v):later[epoch]=k
         elif v.get('status') in ('partial','blocked') and epoch in later:resolved[k]=later[epoch]
     return resolved
 
@@ -22,11 +24,19 @@ def _unsettled(result):
         result.get('status') in ('partial','failed') and disposition=='record_result')
 
 
+def mismatched_steps(state):
+    results=state.get('results') or {}
+    return [row['key'] for row in state.get('requested_steps') or []
+            if row['key'] in results and row.get('task') and results[row['key']].get('task')
+            and results[row['key']]['task']!=row['task']]
+
+
 def decision(state,*,alive=True,now=None):
     from ark_modules.core import batch_disposition,meets_dependency
     results=state.get('results') or {};plan=state.get('requested_steps') or []
     resolved=collection_replacements(state)
-    done=[k for k,v in results.items() if meets_dependency(v) or k in resolved]
+    mismatched=mismatched_steps(state)
+    done=[k for k,v in results.items() if k not in mismatched and (meets_dependency(v) or k in resolved)]
     pending=[r for r in plan if r['key'] not in results]
     issues=[k for k,v in results.items() if k not in done]
     out=dict(run_id=state.get('run_id'),status=state.get('status'),done=done,
@@ -39,6 +49,7 @@ def decision(state,*,alive=True,now=None):
     if end and datetime.fromisoformat(end)<=(now or datetime.now(timezone.utc)):
         return dict(out,next='expired_no_replay')
     inflight=state.get('in_flight')
+    if mismatched:return dict(out,next='reconcile_effect',mismatched=mismatched)
     if inflight or any(_unsettled(v) for k,v in results.items() if k not in resolved):
         return dict(out,next='reconcile_effect',in_flight=inflight)
     if any(batch_disposition(v)=='recover_current_page' and k not in state.get('navigation_recovered',[])
@@ -65,7 +76,8 @@ def supervision(state, *, alive, now=None):
     terminal=bool(state.get('finished_at')) or advice['next']=='terminal_no_replay'
     expired=bool(expiry and datetime.fromisoformat(expiry)<=now)
     resolved=collection_replacements(state)
-    has_unsettled=any(_unsettled(r) for k,r in results.items() if k not in resolved)
+    has_unsettled=bool(advice.get('mismatched') or mismatched_steps(state)) or any(
+        _unsettled(r) for k,r in results.items() if k not in resolved)
     nxt=advice['next']
     if alive and not terminal:
         if expired:nxt='expired_no_replay'
@@ -75,6 +87,8 @@ def supervision(state, *, alive, now=None):
     vector=state.get('execution_vector') or {}
     if nxt=='finish' and vector.get('business_complete') is False:nxt='review_unfinished'
     out=dict(run_id=state.get('run_id'),status=state.get('status'),next=nxt,image='not_needed',receipt='receipt.json')
+    if state.get('maa_update') and nxt!='wait':
+        out['maa_update']=state['maa_update']
     if state.get('store_navigation') and not terminal:
         out['store_navigation']=state['store_navigation']
     if active:out['in_flight']=active

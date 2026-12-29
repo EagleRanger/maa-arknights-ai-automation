@@ -13,16 +13,21 @@ if __name__=='__main__':
     p.add_argument('--before',type=Path);p.add_argument('--after',type=Path)
     p.add_argument('--effect',type=Path,help='经过实图核对的前后数值、商品及实际支出')
     a=p.parse_args();a.plan.resolve().relative_to((ROOT/'outputs/daily_event_extras').resolve())
+    if a.mode in ('scan-only','infinite-review'):
+        from event_shop_settlement_v1 import store_index
+        from ark_host.cooperation_v1 import read_message
+        folder=a.plan.resolve().parent/f'step-{a.step}'
+        if (a.effect or a.before or a.after or a.plan.name!='plan.json'
+                or store_index(folder,read_message(a.plan))!=a.step):
+            p.error('只核唯一商店原图；须先核清前序步骤，不能手填效果')
     if a.mode=='infinite-review':
         from event_infinite_store_v1 import payment,reconcile_pending
         from event_store_review_v1 import report_addendum
         from local_ocr_v6_small_v3 import reader
-        if a.effect or a.before or a.after or a.step!=0 or a.plan.name!='plan.json':
-            p.error('仅核原单，不允许传入外部数字或图片')
         result=payment(a.plan.resolve(),a.step)
         if not result:
             with reader() as engine:
-                result=reconcile_pending(a.plan.resolve().parent/'step-0',engine,apply=a.apply)
+                result=reconcile_pending(folder,engine,apply=a.apply)
         if a.apply:
             note=report_addendum(a.plan,a.step)
             if not note:raise ValueError('原单核账结果未通过日报复核')
@@ -33,9 +38,6 @@ if __name__=='__main__':
         from starlight_store_close_v1 import scan_only
         from event_store_review_v1 import report_addendum
         from executor_turn_end_v1 import arm
-        if a.effect or a.before or a.after or a.step!=0 or a.plan.name!='plan.json':
-            p.error('只读原单前后帧，不接受手填的效果或图片')
-        folder=a.plan.resolve().parent/'step-0'
         if (folder/'payment_resolution.json').exists():
             result=scan_only(folder)
         else:

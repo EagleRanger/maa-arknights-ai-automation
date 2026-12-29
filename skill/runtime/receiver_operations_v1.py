@@ -218,6 +218,62 @@ def extra(session, inputs, context, previous, task):
     raise ValueError('尚未绑定的任务：' + task)
 
 
+def inspect_mainline(session,inputs,context,previous,operation):
+    """A navigation-only request is not a battle, replay permission or clearance."""
+    import maa_mainline_index_v1 as nav
+    from account_progress_v1 import uid_from_items
+    from daily_home_state_v1 import home_anchors
+    from daily_fast_proxy_yw_v1 import page_kind
+    from ark_modules.runtime_session import blocked
+    app=session.app
+    stages=inputs['inspect_stages']
+    chapter=nav.inspection_chapter(stages)
+    checkpoint=getattr(session,'inspection_resume',None)
+    proof=dict(battle_started=False,home_verified=False,visited=[])
+    if checkpoint:
+        from copy import deepcopy
+        proof.update(deepcopy(checkpoint))
+        proof.update(home_verified=False,restored=False)
+    try:
+        resolved=nav.episode_stage_ids(app._maa_install_root(),stages)
+    except (OSError,ValueError,KeyError,TypeError,AttributeError) as exc:
+        if checkpoint:
+            return Result('partial','目录变化，保留原检查和原难度',data=dict(proof,next='recover_current_page'))
+        return blocked('本机目录不含所选关卡的完整层次：'+str(exc))
+    def hold(reason):
+        return Result('partial',reason,data=dict(proof,next='recover_current_page'))
+    def home(items):
+        return home_anchors(items) and nav._unobstructed(items)
+    try:
+        start=app.shot('inspect_home')
+        items=app.ocr(start)
+        if not home(items):return hold('起点不是已核实首页，留在原页')
+        account=uid_from_items(items)
+        terminal=nav._one(items,'终端',(1250,65,1655,440))
+        if not terminal:return hold('未读到唯一终端')
+        nav._navigation_input(app,terminal)
+        entry=nav._observe(app,'inspect_terminal',nav.terminal_home)
+        if not entry or nav.navigate(app,chapter,*entry) is not True:
+            return hold('未确认目标章节地图')
+        current=nav._observe(app,'inspect_map',lambda rr:nav.map_layer(rr,chapter))
+        if not current:return hold('未确认当前难度')
+        nav.inspect_layers(app,current,stages,resolved=resolved,progress=proof)
+        if not proof['restored']:return hold('保留原页，核对当前关卡和环境；不提交战斗')
+        nav._navigation_input(app,(400,55))
+        quick=nav._observe(app,'inspect_shortcuts',lambda rr:page_kind(rr)[0]=='quick_nav')
+        if not quick:return hold('未确认快捷菜单')
+        nav._navigation_input(app,page_kind(quick[1])[1])
+        final=nav._observe(app,'inspect_return',home)
+        if not final or account and uid_from_items(final[1])!=account:return hold('首页未核实')
+        proof['home_verified']=True
+        evidence=tuple(r['detail'] for r in proof['visited'])+(str(final[0]),)
+        if proof['status']!='verified_navigation_only':
+            return Result('partial','部分目标不在当前视口；已恢复并返回，不替换关卡',evidence,proof)
+        return Result('succeeded','已核对普通与磨难详情，原环境已恢复，未开战',evidence,proof)
+    except (OSError,RuntimeError,TypeError,ValueError,AttributeError) as exc:
+        return hold('主线导航待复核：'+str(exc)[:140])
+
+
 def binding(task):
     spec,handler=_binding(task)
     if task in {'module.one','module.bulk','module.audit','module.resolve','operator.modules','operator.paradox.prepare'}:
@@ -240,6 +296,8 @@ def binding(task):
 
 
 def _binding(task):
+    if task=='mainline.inspect':
+        return Operation(task,'mainline','inspect',('_maa_install_root','ocr','shot','tap','back','swipe','wait')),inspect_mainline
     if task == 'spa.badges':
         from stronghold_badges_trial_v1 import run
         return Operation(task,'exploration','badges',('ocr','shot','_maa_install_root')),run

@@ -18,7 +18,7 @@
 | 悖论模拟 | `paradox` | [单名或清理全部已开放未通者](paradox-simulation.md)，不附带培养。 |
 | 技能专精 / 干员模组 | `training` / `module`；`training-status`（只查说明） | [按账号选择](operator-and-voucher-interfaces.md)。只查专精计划或进度不启动培养。模组默认一阶。 |
 | 凭证交易所 | `vouchers` | 查看、黄票预算或具名红票兑换；不把预算当购买。 |
-| 主线 | `mainline` | 指定普通关，当前公开入口适配第 1 至 9 章；不自动扫旧章节。 |
+| 主线 | `mainline` | 第 1–9 章普通单关；高章 `inspect_stages` [仅检查导航](workflows.md)，不提交战斗、不自动扫旧章节。 |
 
 首次设置见[接入](receiver-integration.md)。遇到中断看[接续](continuation-and-closeout.md)；各玩法的已知限制见[可选功能](beta-features-20261103.md)。
 

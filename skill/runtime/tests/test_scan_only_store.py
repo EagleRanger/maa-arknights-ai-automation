@@ -68,6 +68,91 @@ def test_scan(tmp_path,case):
     atomic_json(out/'action.json',dict(a,gui_pid=11))
     assert review.store_feedback(root,DAY)['action']=='readback_only'
 
+@pytest.mark.parametrize('case',['done','missing','wrong_account','unreadable','locked','unresolved','wrong_parent','rewards_missing'])
+def test_unverified_second_store_blocks_closed_primary(tmp_path,case):
+    from executor_turn_end_v1 import settled,folder
+    primary,t,step,a,_=sample(tmp_path)
+    primary.update(results=[dict(a,id=t['id'])])
+    atomic_json(step.parent/'plan.json',primary)
+    atomic_json(step/'action.json',a)
+    assert close.scan_only(step,words,apply=True)
+    rid=DAY+'-exchange'
+    path=step.parent.parent/rid/'plan.json'
+    desc=dict(status='needs_effect_review',evidence=str(path))
+    manifest=dict(run_id=DAY,finished_at='2099-01-01T01:00:00+08:00',status='partial_or_blocked',
+                  cleanup_verified=True,run_summary=dict(event_toolbox_tail=dict(exchange_tail=desc)))
+    atomic_json(tmp_path/'outputs/run_manifests'/(DAY+'.json'),manifest)
+    atomic_json(folder(tmp_path,DAY)/'pending.json',dict(run_id=DAY,
+        report=dict(domain_issues=['当期小游戏／有限库存商店尚待核实；不重打日常关卡'])))
+    if case=='missing':
+        assert not settled(tmp_path,DAY)
+        return
+    child_task=dict(t,exchange_window=True,progress_key='stock-old')
+    link=dict(account='sample',event='上期活动',closes=t['identity']['closes'],stock='stock-old')
+    child=dict(run_id=rid,event=link['event'],exchange=link,account_scope='sample',backend='MAA.exe',parent_daily=DAY,
+               earned_rewards=dict(status='verified'),tasks=[child_task],status='verified_skip',
+               results=[dict(id=t['id'],status='verified_skip',submitted=False,
+                        reason='no_event_currency',return_home=dict(status='home_verified'))])
+    if case=='wrong_account':child['account_scope']='changed'
+    if case=='wrong_parent':child['parent_daily']='other'
+    if case=='unresolved':child['status']='needs_effect_review'
+    if case=='rewards_missing':child.pop('earned_rewards')
+    atomic_json(path,{} if case=='unreadable' else child)
+    if case=='locked':atomic_json(store_lock(path.parent/'step-0')[0],{'status':'submission_unsettled'})
+    feedback=review.store_feedback(tmp_path/'outputs',DAY)
+    if case=='done':
+        assert feedback['exchange_result']['status']=='verified_skip' and settled(tmp_path,DAY)
+    else:
+        assert feedback['action']=='readback_only' and not settled(tmp_path,DAY)
+
+
+@pytest.mark.parametrize('gap',['none','missing_shop','decision','claimed_with_remaining'])
+def test_report_is_not_a_shortcut_around_obligations(tmp_path,gap):
+    from executor_turn_end_v1 import daily_outcome,settled,folder
+    primary,t,step,a,_=sample(tmp_path)
+    primary.update(results=[dict(a,id=t['id'])])
+    atomic_json(step.parent/'plan.json',primary)
+    atomic_json(step/'action.json',a)
+    assert close.scan_only(step,words,apply=True)
+    manifest=dict(run_id=DAY,finished_at='2099-01-01T01:00:00+08:00',status='completed',
+                  cleanup_verified=True,business_complete=True)
+    report=dict(workflow_completed=True,domain_issues=[])
+    if gap=='missing_shop':
+        manifest['run_summary']=dict(event_toolbox_tail=dict(exchange_tail={'event':'previous'}))
+    if gap=='decision':report['decision_requests']=['review']
+    if gap=='claimed_with_remaining':manifest['remaining']=['other']
+    atomic_json(tmp_path/'outputs/run_manifests'/(DAY+'.json'),manifest)
+    atomic_json(folder(tmp_path,DAY)/'pending.json',dict(run_id=DAY,report=report))
+    result,_=daily_outcome(tmp_path,DAY,manifest)
+    assert settled(tmp_path,DAY)==result['business_complete']==(gap=='none')
+    assert (result['status']=='closed')==(gap=='none')
+    if gap=='missing_shop':assert result['status']=='reconcile_only'
+
+
+@pytest.mark.parametrize('kind',['other','mismatched_currency','own','foreign','missing'])
+def test_share_lock_reads_the_actual_source_without_mutating_older_plan(tmp_path,kind):
+    plan,t,out,action,lock=sample(tmp_path)
+    plan['results']=[dict(id=t['id'],status='prepared',submitted=False)]
+    atomic_json(out.parent/'plan.json',plan)
+    owner=out.parent.parent/'different'/'step-0'
+    if kind=='own':owner=out
+    elif kind=='foreign':owner=tmp_path/'different'/'step-0'
+    if kind!='own':
+        identity=dict(t['identity'],currency='foreign') if kind=='mismatched_currency' else t['identity']
+        atomic_json(owner.parent/'plan.json',dict(plan,run_id='different',tasks=[dict(t,identity=identity)]))
+        if kind!='missing':atomic_json(owner/'action.json',action)
+    atomic_json(lock,dict(step=str(owner),status='submission_unsettled'))
+    raw=lock.read_bytes()
+    row=review.store_feedback(tmp_path/'outputs',DAY)
+    assert row['action']=='readback_only' and lock.read_bytes()==raw
+    assert not (out/'payment_resolution.json').exists()
+    if kind=='other':
+        assert row['payment_origin']['run_id']=='different'
+        assert row['payment_origin']['evidence']==str(owner/'action.json')
+        assert row['current_purchase_submitted'] is False
+    else:assert 'payment_origin' not in row
+
+
 def test_new_daily_scan_in_original_chain(tmp_path):
     plan,t,out,a,lock=sample(tmp_path)
     app=NS(ocr=words,_maa_task_queue_running=lambda:False)

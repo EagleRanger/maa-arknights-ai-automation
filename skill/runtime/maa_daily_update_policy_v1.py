@@ -5,7 +5,42 @@ from pathlib import Path
 from unittest.mock import patch
 import json
 import time
+import re
 from ark_host.cooperation_v1 import atomic_json, read_message
+
+
+def settle_gui(sample, accept, wait, clock=time.monotonic, timeout=120):
+    """Watch only this launch. Never submit a task, reuse old HWNDs or replay anything."""
+    began=clock();old_pid=None;last=None;stable=0;clicked=False;updating=False;download_done=None
+    deferred_owner=None
+    while clock()-began<timeout:
+        pid,hwnd,tail=sample()
+        if 'Delegated pending update failed' in tail:return False
+        restart=('Delegating pending update apply' in tail or 'Pending update package detected' in tail
+                 or 'Shutdown and restart' in tail)
+        if old_pid is None and pid and not updating and not restart:old_pid=pid
+        if not clicked and not restart:
+            try:
+                answer=accept()
+                if isinstance(answer,tuple):deferred_owner=answer
+                clicked=bool(answer)
+            except OSError:pass  # window provider disappeared during the official restart
+        updating=updating or (clicked and deferred_owner is None) or restart
+        stable=stable+1 if pid and (pid,hwnd)==last else int(bool(pid))
+        last=(pid,hwnd)
+        if updating:
+            if stable>=2 and ('Delegated pending update completed successfully' in tail and (old_pid is None or pid!=old_pid) or
+                    (old_pid and pid!=old_pid and 'Version v' in tail and 'Delegating pending update apply' not in tail)):
+                return True
+        elif deferred_owner is not None:
+            if stable>=2 and last==deferred_owner:return True
+        elif stable>=2 and clock()-began>=10:
+            if not ('Start to download file' in tail and 'MAAComponent-OTA-' in tail):return True
+            if re.search(r'Update\.UpdatePackage has been set: .*? -> `MAAComponent-OTA-',tail):
+                if download_done is None:download_done=clock()
+                if clock()-download_done>=15:return True  # downloaded only, no install accepted/started
+        wait(1)
+    return False
 
 
 def game_day():
@@ -13,21 +48,8 @@ def game_day():
 
 
 def observe_install_identity(app):
-    """Notice manual/OTA changes at the real startup boundary. No network or game actions."""
-    try:
-        root=Path(app._maa_install_root())
-        version=app._maa_version_from_deps(str(root))
-        resource=read_message(root/'resource/version.json').get('last_updated')
-        if not version or not resource:return
-        now={'version':str(version),'resource':str(resource)}
-        path=Path(app.OUTPUT_DIR)/'maa_update_policy'/'installed_identity.json'
-        old=read_message(path)
-        if old==now:return
-        if old.get('version') and old.get('resource'):
-            app._RUN_SUMMARY['maa_observed_identity_change']={'from':old,'to':now,'source':'installed_files'}
-        atomic_json(path,now)
-    except (OSError,ValueError,AttributeError,TypeError):
-        return  # Do not block the daily or infer that an update happened.
+    from maa_update_brief_v1 import observe
+    observe(app)
 
 
 def download_prompt(ua,app,rows):
@@ -61,6 +83,15 @@ def download_prompt(ua,app,rows):
         and getattr(labels['稍后'],'AutomationId',None)=='Cancel'):
         return {'稍后':labels['稍后']}
     return None
+
+
+def startup_allowed(upd,package=''):
+    # The updater's channel and the player's install preference are independent
+    # of the read-only upstream comparison requested by the user.
+    if str(upd.get('VersionType','')).casefold()!='stable':return True
+    if upd.get('AutoInstallUpdatePackage') is False:return False
+    return not re.search(r'[-.](alpha|beta|rc|nightly|dev)(?=[.\d_\-]|$)',
+                         ' '.join(str(x or '') for x in (package,upd.get('Name'),upd.get('UpdatePackage'))),re.I)
 
 
 def update_dialog(ua, app, accept):
@@ -105,25 +136,44 @@ def boundary(app):
     state = dict(phase='daily_active' if saved_at_entry.get('game_day') == game_day()
                  else 'initial_startup', deferred=False)
     last_poll = [0.0]
-    observe_install_identity(app)
+    cursor=[None]
+    # The outer boundary is installed before the selected host binds its MAA.
+    # Observing here would record AppData's unrelated version every morning.
 
     def config():
         p = Path(app.MAA_CONFIG) / 'gui.new.json'
         return p, json.loads(p.read_text('utf-8-sig'))
 
     def launch():
+        observe_install_identity(app)
+        if state['phase']!='initial_startup':
+            from maa_update_brief_v1 import publish
+            publish(app)
         app._RUN_SUMMARY['maa_update_policy'] = state
+        if state['phase']=='initial_startup' and getattr(app,'MAA_GUI_LOG',None):
+            path=Path(app.MAA_GUI_LOG)
+            cursor[0]=path.stat().st_size if path.exists() else 0
         p, cfg = config()
         upd = cfg.setdefault('Update', {})
         saved = read_message(deferred)
         if state['phase'] == 'initial_startup':
             for key, value in (saved.get('settings') or {}).items():
                 upd[key] = value
-            if saved.get('package') and saved.get('game_day') != game_day():
+            current=getattr(app,'_maa_version_from_deps',lambda:'')()
+            ota=re.search(r'-OTA-v([\d.]+)_v([\d.]+)-',str(saved.get('package','')),re.I)
+            if ota and current and ota[1]!=str(current).lstrip('v'):
+                saved.pop('package',None);saved.pop('target',None)
+                atomic_json(deferred,saved)
+            if saved.get('package') and saved.get('game_day') != game_day() and startup_allowed(upd,saved['package']):
                 package = Path(app.MAA_ROOT) / saved['package']
                 if package.is_file():
                     upd['UpdatePackage'] = saved['package']
                     atomic_json(deferred, dict(saved, restored_for_startup=True))
+            if upd.get('UpdatePackage') and not startup_allowed(upd):
+                saved.update(package=upd['UpdatePackage'],target=upd.get('Name'))
+                atomic_json(deferred,saved)
+                upd['UpdatePackage']=''
+                state['deferred']=True
             app._atomic_write_json(str(p), cfg)
         else:
             saved.setdefault('settings', {k: upd.get(k) for k in (
@@ -144,28 +194,45 @@ def boundary(app):
 
     def settle_initial():
         observe_install_identity(app)
+        from maa_update_brief_v1 import publish
         app._RUN_SUMMARY['maa_update_policy'] = state
         if state['phase'] != 'initial_startup':
+            publish(app)
             return
         import uiautomation as ua
-        # Only an actual startup prompt is accepted; no unrelated confirmation.
-        for attempt in range(3):
-            result=update_dialog(ua, app, True)
+        allowed=startup_allowed(read_message(Path(app.MAA_CONFIG)/'gui.new.json').get('Update') or {})
+        def accept():
+            result=update_dialog(ua,app,allowed)
             if isinstance(result,tuple):
                 state['deferred']=True
-                from maa_window_handle_v3 import inventory,choose
-                for _ in range(5):
-                    original_wait(1)
-                    live=choose(inventory(app.MAA_PATH)) or {}
-                    if (live.get('pid'),live.get('hwnd'))==result:break
-                else:return False
-                break
+                app.log('[MAA更新] 下载提示已选稍后，复核同一主窗口，不重启')
+                return result
+            if result and not allowed:
+                state['deferred']=True
+                return False
             if result:
-                state['accepted_at_initial_startup'] = True
-                original_wait(3)
-                break
-            if attempt < 2:
-                original_wait(1)
+                state['accepted_at_initial_startup']=True
+                return True
+            return False
+        if getattr(app,'MAA_GUI_LOG',None):
+            from maa_window_handle_v3 import choose,inventory
+            p=Path(app.MAA_GUI_LOG)
+            if cursor[0] is None:cursor[0]=p.stat().st_size if p.exists() else 0
+            def sample():
+                try:
+                    with p.open('rb') as f:
+                        size=f.seek(0,2);f.seek(max(cursor[0] if size>=cursor[0] else 0,size-262144))
+                        tail=f.read().decode('utf8','replace')
+                except OSError:tail=''
+                row=choose(inventory(app.MAA_PATH)) or {}
+                return row.get('pid'),row.get('hwnd'),tail
+            if not settle_gui(sample,accept,original_wait):
+                state['restart_verified']=False
+                return False
+            state['restart_verified']=True
+            observe_install_identity(app)
+        else:accept()
+        publish(app)
         state['phase'] = 'daily_active'
         state['next_update_window'] = 'next_daily_startup'
         # Persist the daily phase even when the first GUI process stays alive.
@@ -175,6 +242,12 @@ def boundary(app):
             'AutoInstallUpdatePackage', 'AutoDownloadUpdatePackage', 'CheckOnStartup', 'DoNotShowUpdate')})
         saved['game_day'] = game_day()
         atomic_json(deferred, saved)
+        return True
+
+    def refresh():
+        if state['phase']!='initial_startup' or not getattr(app,'_RUN_MUTEX_HANDLE',None) or app._maa_task_queue_running() is not False:return False
+        if not app._maa_process_exists():launch()
+        return settle_initial()
 
     def wait(seconds):
         result = original_wait(seconds)
@@ -186,7 +259,23 @@ def boundary(app):
                 app.log('[MAA更新] 日常进行中已选稍后；剩余流程继续，下次日常启动再更新')
         return result
 
-    with patch.object(app, '_launch_maa_for_background_control', launch), \
+    original_package=getattr(app,'_maa_update_package',None)
+    def eligible_package(root=None):
+        row=original_package(root) if original_package else None
+        if not row:return row
+        # Do not interfere with an actual broken installation's repair path.
+        base=Path(root or app.MAA_ROOT)
+        opts=read_message(base/'config/gui.new.json').get('Update') or {}
+        if saved_at_entry.get('game_day')!=game_day():
+            opts.update(saved_at_entry.get('settings') or {})
+        if not startup_allowed(opts,row.get('path')) and app._maa_critical_files_healthy(str(base)):
+            return None
+        return row
+
+    with patch.object(app, '_maa_update_package', eligible_package,create=True), \
+         patch.object(app, '_launch_maa_for_background_control', launch), \
+         patch.object(app, '_maa_refresh_before_activity', refresh, create=True), \
          patch.object(app, 'wait', wait), \
+         patch.object(app, '_maa_initial_update_pending', lambda: state['phase']=='initial_startup', create=True), \
          patch.object(app, '_maa_daily_settle_initial_update', settle_initial, create=True):
         yield

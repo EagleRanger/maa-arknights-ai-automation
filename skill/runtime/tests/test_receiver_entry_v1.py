@@ -241,6 +241,21 @@ class PublicEntryTests(unittest.TestCase):
             self.assertEqual(ark.main(['continue', 'base', '--output', 'outputs/original']), 0)
             self.assertEqual(submit.call_args.args[1], {'action': 'goal', 'goal': 'base', 'inputs': {}})
 
+    def test_same_public_request_id_deduplicates_without_new_command(self):
+        with TemporaryDirectory() as directory:
+            out=Path(directory)
+            save(out/'receipt.json',dict(run_id='live',controller_pid=123,status='awaiting_ai'))
+            command=dict(action='observe',request_id='same-message-1')
+            with patch('tools.ark_cooperation_control.process_alive',return_value=True):
+                first=host.submit(out,command)
+                second=host.submit(out,command)
+            self.assertEqual(first['status'],'submitted_not_completed')
+            self.assertEqual(second['status'],'deduplicated_not_completed')
+            self.assertEqual(first['command'],second['command'])
+            self.assertEqual(len(list((out/'commands').glob('*.json'))),1)
+            with patch('tools.ark_cooperation_control.process_alive',return_value=True), self.assertRaises(ValueError):
+                host.submit(out,dict(action='home',request_id='same-message-1'))
+
     def test_reuse_current_account_session_without_new_environment(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

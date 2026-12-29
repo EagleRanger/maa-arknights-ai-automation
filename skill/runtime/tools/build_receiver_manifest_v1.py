@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ADDITIONS = ('startup_transition_v1.py','battle_incident_v1.py','tools/battle_review_v1.py','stronghold_badges_trial_v1.py','operator_module_queue_v1.py','scan_retry_v1.py','poll_frames_v1.py','paradox_simulation_v1.py','tests/test_receiver_paradox_v1.py','ark.py', 'arknights_auto.py', 'receiver_setup_v1.py', 'receiver_catalog_v1.py',
     'receiver_operations_v1.py', 'receiver_session_v1.py', 'receiver_goals_v1.py',
     'maa_mainline_index_v1.py', 'tests/test_maa_mainline_index_v1.py', 'tests/test_startup_sync_v1.py',
+    'tests/test_mainline_environments_v1.py',
     'tests/test_event_route_hot_resource_v1.py','ark_modules/stage_proof.py',
     'receiver_store_followup_v1.py','tests/test_receiver_remaining_v1.py','maa_queue_submit_v2.py',
     'receiver_context_v1.py','tests/test_single_chat_v1.py','receiver_habits_v2.py','tests/test_receiver_habits_v2.py','upgrade_bases_v2.json',
@@ -68,9 +69,20 @@ def build(root=ROOT):
     names.update({'maa_window_handle_v3.py','tests/test_maa_minimized_login_20261221.py'})
     names.update({'event_infinite_store_v1.py','tests/test_infinite_store_v1.py'})
     names.add('tests/test_scan_only_store.py')
+    names.update({'daily_farm_closeout_v1.py','receiver_gui_location_v1.py'})
+    names.update({'task_axis_v1.py','tests/test_receiver_axis.py'})
+    names.update({'navigation_routes_v1.py','navigation_tree_v1.json','maa_navigation_resources_v1.py',
+                  'tests/test_navigation_routes_v1.py'})
+    names.add('tests/test_daily_home_state_v1.py')
+    names.add('tests/test_ocr_ready_before_login.py')
+    names.update({'frame_pipeline_v1.py','tests/test_frame_pipeline_v1.py'})
+    names.update({'ark_modules/room_facts.py','tests/test_room_facts_v1.py'})
+    names.add('tests/test_axis_material_selection.py')
     names.add('tests/test_terminal_store_return.py')
     names.add('tests/test_store_window_v1.py')
     names.add('tests/test_cold_gate_recovery.py')
+    names.update({'maa_update_brief_v1.py','tests/test_maa_update_brief_v1.py','tests/test_late_cleanup_binding.py'})
+    names.update({'maa_release_delta_v1.py','maa_stable_features_v1.py','tests/test_maa_stable_delta_v1.py'})
     names.discard('event_attention_dispatch.py')
     rows = []
     for name in sorted(names):

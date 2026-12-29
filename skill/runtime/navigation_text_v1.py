@@ -96,7 +96,10 @@ def crop_read(app, path, rect, scale=2):
     engine = getattr(app, '_ocr_engine', None)
     if not callable(engine):
         return []
-    image = cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), 1)
+    from frame_pipeline_v1 import FrameScope
+    scope=getattr(app,'_frame_pipeline',None)
+    image=(scope.image_for_region(path) if isinstance(scope,FrameScope)
+           else cv2.imdecode(np.fromfile(str(path), dtype=np.uint8), 1))
     l, t, r, b = rect
     if image is None or image.shape[:2] != (1080, 1920):
         return []

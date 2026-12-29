@@ -74,7 +74,13 @@ def chapter_index(items):
 
 
 def gallery_entry(items):
-    if index_mode(items) is not None or not any(key(t) == key('主题曲') for t,x,y in items):
+    if index_mode(items) is not None or not _unobstructed(items):
+        return None
+    titles=[key(t) for t,x,y in items if 240<=x<=960 and 110<=y<=430]
+    title=key('主题曲')
+    if title not in titles and not (
+            any(t.endswith(title) for t in titles)
+            and _one(items,'曲谱',(300,855,535,1075))):
         return None
     return _one(items,'乐章收录',(1400,0,1920,150))
 
@@ -119,6 +125,12 @@ def _transition_rows(app, frame, expected):
     """Read only the evidence needed after a known click; full OCR is the fallback."""
     if not callable(getattr(app,'_ocr_engine',None)):
         return app.ocr(frame)
+    if expected in ('gallery','timeline','chapter_grid_scroll'):
+        # The toolbar becomes legible before chapter cards stop changing size.
+        image=_image(frame)
+        if image is not None and image.shape[:2]==(1080,1920):
+            import numpy as np
+            if np.percentile(image[145:975:8,45:1700:8],99)<70:return []
     from navigation_text_v1 import crop_read
     if expected == 'chapter_card':
         button = crop_read(app,frame,(1480,850,1875,1000),scale=2)
@@ -161,6 +173,252 @@ def _chapter_template(templates, episode):
     return templates / f'{episode:02d}@EnterEpisodeNew.png'
 
 
+def _map_labels(rows,area):
+    x1,y1,x2,y2=area
+    return [(key(t),int(x),int(y)) for t,x,y in rows if x1<=x<=x2 and y1<=y<=y2]
+
+
+def _unobstructed(rows):
+    return not any(fragment in key(t) for t,_,_ in rows for fragment in
+                   ('首页','确认','取消','是否','网络异常','获得物资','开始行动','开始突袭','代理指挥','演习','进入活动','前往章节'))
+
+
+_ENV_FULL={'标准实战环境':'normal','磨难险地环境':'hard'}
+_ENV_CHOICE={'normal':'标准','hard':'磨难'}
+
+
+def inspection_home(app):
+    from daily_home_state_v1 import home_anchors
+    if not getattr(app,'_RUN_MUTEX_HANDLE',None) or app._maa_task_queue_running() is not False:
+        return False
+    path=app.shot('inspect_home_recheck')
+    rows=app.ocr(path)
+    return home_anchors(rows) and _unobstructed(rows)
+
+
+def map_layer(items,chapter):
+    if not 10<=chapter<=14 or current_map(items)!=chapter or not _unobstructed(items):return None
+    # Closed selector is at the lower left. When expanded its caption slides
+    # to the middle and the unselected alternatives have SHORT names.
+    labels=_map_labels(items,(32,850,1160,1075))
+    active=[(_ENV_FULL[t],(x,y)) for t,x,y in labels if t in _ENV_FULL and x<=470 and y<1015]
+    if len(active)!=1 or any(t in ('剧情','磨难','标准') and y>990 for t,x,y in labels):return None
+    return active[0]
+
+
+def environment_option(items,chapter,current,target):
+    if (not 10<=chapter<=14 or current not in _ENV_CHOICE or target not in _ENV_CHOICE
+            or current==target or current_map(items)!=chapter or not _unobstructed(items)):return None
+    labels=_map_labels(items,(30,845,1320,1075))
+    if [_ENV_FULL[t] for t,_,_ in labels if t in _ENV_FULL]!=[current]:return None
+    if not any(t=='剧情' and y>=995 for t,_,y in labels):return None
+    points=[(x,y) for t,x,y in labels if t==_ENV_CHOICE[target] and y>=995]
+    return points[0] if len(points)==1 else None
+
+
+def _navigation_input(app,point):
+    if not getattr(app,'_RUN_MUTEX_HANDLE',None) or app._maa_task_queue_running() is not False:
+        raise RuntimeError('navigation no longer owns this page')
+    if app.tap(*point) is False:raise RuntimeError('navigation input not confirmed; no retry')
+
+
+def _observe(app,tag,check,*,reader=None):
+    for n in range(3):
+        app.wait(1.35 if n==0 else .5)
+        p=app.shot(f'{tag}_{n}')
+        # In a transition the old label has disappeared and the new label
+        # has not drawn yet. A blank strip can only defer the first read.
+        if n==0 and tag=='environment_result':
+            frame=_image(p)
+            if frame is not None and frame.shape[:2]==(1080,1920):
+                if (frame[944:985,170:380].min(axis=2)>184).sum()<32:continue
+        items=(reader or app.ocr)(p)
+        if check(items):return p,items
+    return None
+
+
+def switch_environment(app,chapter,target,observed):
+    """Stay on the same verified map. Never infer the new layer from a click."""
+    if target not in _ENV_CHOICE:return None
+    _,items=observed
+    shown=map_layer(items,chapter)
+    if not shown:return None
+    current,button=shown
+    if current==target:return observed
+    _navigation_input(app,button)
+    menu=_observe(app,'environment_choices',
+        lambda rr:environment_option(rr,chapter,current,target))
+    if not menu:return None
+    _navigation_input(app,environment_option(menu[1],chapter,current,target))
+    return _observe(app,'environment_result',
+        lambda rr:(map_layer(rr,chapter) or [None])[0]==target)
+
+
+def inspection_chapter(stages):
+    if not isinstance(stages,(list,tuple)) or not stages or not all(
+            isinstance(s,str) and re.fullmatch(r'1[0-4]-[1-9][0-9]?',s) for s in stages):
+        raise ValueError('only ordinary chapter 10-14 map nodes')
+    if len(set(stages))!=len(stages) or len({s.split('-')[0] for s in stages})!=1:
+        raise ValueError('use unique targets from one chapter')
+    return int(stages[0].split('-')[0])
+
+
+def episode_stage_ids(root, stages):
+    """Resolve display codes against both ordinary and tough entries in this MAA."""
+    import json
+    chapter=inspection_chapter(stages)
+    records=json.loads((Path(root)/'resource/stages.json').read_text('utf-8-sig'))
+    result={}
+    for code in stages:
+        pair={}
+        for layer,prefix in (('normal','main_'),('hard','tough_')):
+            ids={r['stageId'] for r in records if r.get('code')==code
+                 and re.fullmatch(fr'{prefix}{chapter}-[0-9]+',str(r.get('stageId','')))}
+            if len(ids)!=1:raise ValueError(f'{code} {layer}: no unique official stage')
+            pair[layer]=ids.pop()
+        if pair['normal'][5:]!=pair['hard'][6:]:raise ValueError('inconsistent stage identities')
+        result[code]=pair
+    return result
+
+
+def _detail_lines(app,frame):
+    """Read the short header, layer and start label in a single recognizer call."""
+    import cv2
+    rec=getattr(getattr(app,'_ocr_engine',None),'text_recognizer',None)
+    if not callable(rec):return []
+    img=_image(frame)
+    if img is None or img.shape[:2]!=(1080,1920):return []
+    # The label area lies to the right of OPERATION. Do not concatenate
+    # neighbouring map codes with the requested chapter.
+    boxes=((1380,114,1560,168),
+           (1277,123,1334,149),(1685,960,1858,1012))
+    crops=[cv2.resize(img[y:v,x:u],None,fx=3,fy=3) for x,y,u,v in boxes]
+    try:raw,_=rec(crops)
+    except (RuntimeError,TypeError,ValueError,OSError):return []
+    if not raw or len(raw)!=len(crops):return []
+    return [(t,(x+u)//2,(y+v)//2) for (x,y,u,v),(t,conf) in zip(boxes,raw)
+            if .92<=float(conf)<=1.0]
+
+
+def _detail_proof(app,frame,code,layer):
+    lines=_detail_lines(app,frame)
+    # Navigation only. A real stage-start decision remains outside this adapter.
+    if detail_identity(lines,code,layer):return lines
+    return [*app.ocr(frame),*lines]
+
+
+def detail_identity(items,code,layer=None):
+    # Do not use a neighbouring map node behind the drawer as its identity.
+    headings={unicodedata.normalize('NFKC',t).strip().replace('–','-') for t,x,y in items
+              if 1240<=x<=1580 and 94<=y<=190 and re.fullmatch(r'[HS]?\d+-\d+',t.strip())}
+    buttons={key(t) for t,x,y in items if 1300<=x<1920 and 785<=y<=1079}
+    layers={key(t) for t,x,y in items if 1240<=x<=1370 and 105<=y<=165 and key(t) in ('标准','磨难','剧情')}
+    return ((layer is None or layers=={_ENV_CHOICE[layer]}) and headings=={code}
+            and '开始行动' in buttons and not (buttons & {'开始突袭','确认'})
+            and not any(k in t for k in ('是否','确认','理智不足','网络异常') for t,_,_ in items))
+
+
+def stage_coordinate(items,chapter,stage,layer):
+    if (not re.fullmatch(fr'{chapter}-[1-9][0-9]?',stage) or
+            (map_layer(items,chapter) or [None])[0]!=layer):return None
+    matches=[(int(x),int(y)) for t,x,y in items if unicodedata.normalize('NFKC',t).strip().replace('–','-')==stage
+             and 128<x<1795 and 165<y<802]
+    return matches[0] if len(matches)==1 else None
+
+
+def _badges(im):
+    import cv2
+    import numpy as np
+    if im is None or im.shape[:2]!=(1080,1920):return []
+    g=cv2.cvtColor(im,cv2.COLOR_BGR2GRAY)
+    _,_,stats,_=cv2.connectedComponentsWithStats(cv2.inRange(g,180,255))
+    letters=[tuple(map(int,c)) for c in stats if 9<=c[2]<=19 and 20<=c[3]<=30 and 125<=c[4]<=310 and 186<c[1]<1025]
+    out=[]
+    for x,y,w,h,_ in letters:
+        for r,t,u,v,_ in letters:
+            if not (0<=r-x-w<=6 and abs(t-y)<=2 and abs(v-h)<=2 and 26<=r+u-x<=36):continue
+            # The two white EP letters sit directly above the two-digit badge.
+            a=(x+r+u)//2
+            b=y+round(h*1.66)
+            if (a<143 or b<207 or b>1050 or a>1870 or (g[b-12:b+12,a-21:a+21]>180).sum()<=120):continue
+            out.append((a,b))
+    return sorted(set(out),key=lambda p:(p[1],p[0]))
+
+
+def _numbered_card(app, frame, items, templates, chapter):
+    """Resolve a late EP via its own badge, not cover art from Side Stories."""
+    import cv2
+    image=_image(frame)
+    points=_badges(image)
+    engine=getattr(app,'_ocr_engine',None)
+    rec=getattr(engine,'text_recognizer',None)
+    if not points or len(points)>24 or not callable(rec):return None
+    crops=[cv2.resize(image[y-18:y+18,x-25:x+25],None,fx=3,fy=3) for x,y in points]
+    rows,_=rec(crops)
+    if not rows or len(rows)!=len(points):return None
+    hits=[p for p,(n,c) in zip(points,rows) if float(c)>=.90 and key(n)==f'{chapter:02d}']
+    if len(hits)!=1:return None
+    x,y=hits[0]
+    names=getattr(app,'CHAPTER_NAMES',{})
+    if not names.get(chapter):return None
+    labels={key(t) for t,u,v in items if x-205<=u<=x-36 and y-136<=v<=y-28}
+    if any(key(t) in labels for k,t in names.items() if k!=chapter):return None
+    if key(names[chapter]) not in labels:
+        # Some titles are lost on decorated cards; use the local MAA art
+        # inside this exact card. Never search other artwork for confirmation.
+        rect=(max((x-255)*2//3,0),max((y-260)*2//3,0),x*2//3,y*2//3)
+        canvas=cv2.resize(image,(1280,720),interpolation=cv2.INTER_AREA)
+        if not _unique_template(canvas,_chapter_template(templates,chapter),rect,.82)[1]:return None
+    return ('chapter_card',chapter),'tap',(x-110,y-110)
+
+
+def inspect_layers(app,observed,stages,*,resolved=None,progress=None):
+    """Visit both panels per visible stage; never select Start or change a team."""
+    ids=episode_stage_ids(app._maa_install_root(),stages) if resolved is None else resolved
+    chapter=int(stages[0].split('-')[0])
+    initial=map_layer(observed[1],chapter)
+    result=progress if progress is not None else {}
+    result.update(status='unverified',restored=False,battle_started=False)
+    already=result.setdefault('visited',[])
+    expected=[(code,layer,ids[code][layer]) for code in stages for layer in ('normal','hard')]
+    if ([(v['stage'],v['layer'],v['stage_id']) for v in already]!=expected[:len(already)]
+            or not all(v.get('detail') and v.get('map') for v in already)):
+        raise ValueError('inconsistent inspection evidence')
+    if not initial:return result
+    first=result.setdefault('original',initial[0])
+    if first not in _ENV_CHOICE:raise ValueError('unknown original environment')
+    result.pop('pending',None)
+    verified={(v['stage'],v['layer']) for v in already}
+    current=observed
+    for code in stages:
+        for layer in ('normal','hard'):
+            if (code,layer) in verified:continue
+            result['pending']=(code,layer)
+            current=switch_environment(app,chapter,layer,current)
+            if not current:return result
+            pos=stage_coordinate(current[1],chapter,code,layer)
+            if not pos:break
+            _navigation_input(app,pos)
+            detail=_observe(app,'layer_detail_'+code+'_'+layer,lambda rr:detail_identity(rr,code,layer),
+                            reader=lambda p:_detail_proof(app,p,code,layer))
+            if not detail:return result
+            result['visited'].append(dict(stage=code,layer=layer,stage_id=ids[code][layer],
+                                         map=str(current[0]),detail=str(detail[0])))
+            if not getattr(app,'_RUN_MUTEX_HANDLE',None) or app._maa_task_queue_running() is not False:
+                return result
+            if app.back() is False:return result
+            current=_observe(app,'layer_map_'+code+'_'+layer,
+                             lambda rr:(map_layer(rr,chapter) or [None])[0]==layer)
+            if not current:return result
+            result.pop('pending')
+        if result.get('pending'):break
+    current=switch_environment(app,chapter,first,current)
+    if current:
+        result.update(restored=True,last_frame=str(current[0]))
+        if not result.get('pending'):result['status']='verified_navigation_only'
+    return result
+
+
 def grid_action(frame, templates, chapter):
     canvas = _canvas(frame)
     if canvas is None:
@@ -169,6 +427,7 @@ def grid_action(frame, templates, chapter):
     target = _chapter_template(templates,chapter)
     score,point = _unique_template(canvas,target,rect,.82)
     if point:
+        if chapter>=10:return None  # require a separate local EP check
         return ('chapter_card',chapter), 'tap', point
     if score >= .82 or not target.is_file():
         return None                         # two plausible hits or unavailable template
@@ -196,6 +455,9 @@ def _step(app, chapter, frame, items, templates, *, from_card=False):
         return None
     mode = index_mode(items)
     if mode == 'grid':
+        if chapter>=10:
+            confirmed=_numbered_card(app,frame,items,templates,chapter)
+            if confirmed:return confirmed
         return grid_action(frame,templates,chapter)
     if mode == 'timeline':
         return ('timeline',), 'tap', _one(items,'默认进度',(920,0,1520,125))
@@ -283,6 +545,8 @@ def navigate(app, chapter, frame, rows):
             app.log(f'章节导航 EP{chapter:02d} {signature}: {action} {args}')
             seen.add(signature)
             previous = 'overview_enter' if signature[0] == 'overview' and action == 'tap' else signature[0]
+            if not getattr(app,'_RUN_MUTEX_HANDLE',None) or app._maa_task_queue_running() is not False:
+                return stop('导航时控制权已变化')
             if getattr(app,action)(*args) is False:
                 return stop(f'{action} 输入失败，不自动重发')
             app.wait(.75 if previous in ('chapter_card','overview_enter') else .35)

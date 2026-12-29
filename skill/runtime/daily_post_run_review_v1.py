@@ -127,6 +127,9 @@ def publish(result, destination, root):
         return dict(result, needs_project_review=False, status='reviewed_no_new_issue', findings=[])
     if result.get('needs_project_review') is not True:
         return result
+    if supplement_reconciled(result,root):
+        return dict(result,status='reviewed_after_verified_followup',needs_project_review=False,
+                    original_findings=result['findings'],findings=[],next_action='read_terminal_result')
     if store_reconciled(result,root):
         return dict(result,status='reviewed_after_store_reconciliation',needs_project_review=False,
                     original_findings=result['findings'],findings=[],next_action='read_terminal_result')
@@ -144,6 +147,28 @@ def publish(result, destination, root):
     from daily_final_report_sink_v1 import write_json
     write_json(Path(path), packet)
     return dict(result, attention_path=path, delivery_status=packet['delivery_status'])
+
+
+def supplement_reconciled(result,root):
+    rows=result.get('findings') or []
+    if rows and any(r.get('kind')=='cleanup_unverified' for r in rows) and all(
+            r.get('kind') in ('cleanup_unverified','unfinished_workflow','outcome_attention') for r in rows):
+        from executor_result_notice_v1 import CLEANUP_ISSUES
+        from executor_turn_end_v1 import daily_outcome
+        from ark_host.cooperation_v1 import read_message
+        run=result.get('run_id')
+        if (isinstance(run,str) and re.fullmatch(r'daily-[\w-]+',run) and all(
+                isinstance(r.get('evidence',[]),list) and all(isinstance(k,str) and k in CLEANUP_ISSUES
+                for k in r.get('evidence',[])) for r in rows)):
+            manifest=read_message(Path(root)/'outputs/run_manifests'/(run+'.json'))
+            if manifest.get('run_id')!=run:return False
+            outcome,_=daily_outcome(Path(root),run,manifest)
+            return outcome.get('status')=='closed' and bool(outcome.get('cleanup_followup'))
+    if not rows or not all(r.get('kind') in ('unfinished_workflow','outcome_attention') for r in rows):
+        return False
+    from daily_farm_closeout_v1 import followup
+    from executor_turn_end_v1 import settled
+    return bool(followup(Path(root),result['run_id']) and settled(Path(root),result['run_id']))
 
 
 def emit(result, report_path, manifest_path):

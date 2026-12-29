@@ -37,13 +37,13 @@ def steps(rows, prior_keys=()):
 def selected_result(state):
     """Use only the current owner's requested keys and their real returned results."""
     from receiver_resume_v1 import collection_replacements
+    from ark_modules.core import meets_dependency
     resolved=collection_replacements(state);rows=[];results=state.get('results') or {}
     for step in state.get('requested_steps') or []:
         r=results.get(step['key']) or {}
         same=r.get('task')==step['task']
         status=r.get('status') if same else 'unverified'
-        passed=(status=='succeeded' and bool(r.get('evidence'))) or (
-            status=='skipped' and bool(r.get('evidence')) and (r.get('data') or {}).get('skip_verified') is True)
+        passed=same and meets_dependency(r)
         if same and step['key'] in resolved:
             rows.append(dict(key=step['key'],task=step['task'],status='resolved_by_later_check',verified=True,verified_by=resolved[step['key']]))
         else:rows.append(dict(key=step['key'],task=step['task'],status=status,verified=passed))
@@ -88,6 +88,23 @@ def only_safe_deferrals(state):
         if k in results else bool(held.get(k)) for k in (r['key'] for r in state['requested_steps']))
 
 
+def prepare_inspection(app,state,session):
+    """A home observation is a return point, not proof of restored difficulty."""
+    from maa_mainline_index_v1 import inspection_home
+    from ark_modules.core import batch_disposition
+    step,=state['requested_steps']
+    result=state['results'].get(step['key'])
+    if state.get('in_flight') or result and batch_disposition(result)=='reconcile_effect':
+        raise ValueError('原检查步骤仍在途或未决')
+    if not inspection_home(app):raise ValueError('请先回到原账号首页，未领取或确认')
+    if result and result.get('status')=='partial' and result.get('task')=='mainline.inspect':
+        data=result.get('data',{})
+        if data.get('battle_started') is not False:raise ValueError('原检查范围未确认')
+        session.inspection_resume={k:data[k] for k in ('original','visited') if k in data}
+        state.setdefault('inspection_attempts',[]).append(state['results'].pop(step['key']))
+        state['execution_vector']=selected_result(state)
+
+
 def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sleep):
     from ark_host.environment import EnvironmentOwner
     from ark_modules.core import ReceiptStore
@@ -113,6 +130,7 @@ def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sl
         cleanup_verified=False, finished_at=None)
     sink.save(state)
     daily_ui=(data.get('current_goal') or {}).get('id')=='daily'
+    inspecting=len(rows)==1 and rows[0]['task']=='mainline.inspect'
     auto_finish=daily_ui and data.get('auto_finish_custom_daily') is True
     old_log=getattr(app,'LOG_FILE',None)
     commands = out / 'commands'
@@ -221,11 +239,31 @@ def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sl
         sink.save(state)
         print('ARK_MODULE_RETURN ' + json.dumps(supervision(state,alive=True),ensure_ascii=False,separators=(',',':')),flush=True)
 
+    def close_only():
+        if not owner.owns() or app._maa_task_queue_running() is not False:raise ValueError('队列未空，不关闭')
+        app.cleanup_after_task(check_badges=False)
+        remaining=app._running_process_images(('MAA.exe','MuMuNxMain.exe','MuMuNxDevice.exe','MuMuVMMHeadless.exe'))
+        state.update(status='cleanup_partial' if remaining else 'closed',cleanup_verified=not remaining,remaining=remaining)
+
     def finish(action,key=None):
         if state.get('store_navigation') and action!='end':
             raise ValueError('商店导航待核；原会话核实页面后 resume，不重跑日常')
         if not owner.owns() or app._maa_task_queue_running() is not False:
             raise ValueError('控制权或 MAA 队列变化，保留现场')
+        plan=state['requested_steps']
+        if len(plan)==1 and plan[0]['task']=='mainline.inspect':
+            # Never start Recruit/Award/Infrast to close a navigation test.
+            key=plan[0]['key']
+            result=state['results'].get(key) or {}
+            checked=result.get('data') or {}
+            if (action=='end' and not result and not state.get('inspection_attempts')
+                    and not state.get('in_flight') and not state.get('environment_ready')):
+                return close_only()  # explicit exit before navigation, zero new tasks
+            if not (result.get('task')=='mainline.inspect' and not state.get('in_flight') and (
+                    checked.get('home_verified') is True and checked.get('restored') is True
+                    or checked.get('before_action') is True and not state.get('inspection_attempts'))):
+                raise ValueError('主线导航需要先核当前页并恢复，不运行补领')
+            return close_only()
         for entry in state['results'].values():
             if entry.get('task')!='activity.finite_store' or not (entry.get('data') or {}).get('store_review_required'):
                 continue
@@ -261,10 +299,7 @@ def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sl
             if name==key:after=True
             elif after and result.get('task') not in ('observe','navigation.home'):
                 raise ValueError('补领之后又执行了新任务，请重新daily.collect，不重用旧收尾结果')
-        if not owner.owns() or app._maa_task_queue_running() is not False:raise ValueError('队列未空，不关闭')
-        app.cleanup_after_task(check_badges=False)
-        remaining=app._running_process_images(('MAA.exe','MuMuNxMain.exe','MuMuNxDevice.exe','MuMuVMMHeadless.exe'))
-        state.update(status='cleanup_partial' if remaining else 'closed',cleanup_verified=not remaining,remaining=remaining)
+        close_only()
 
     try:
         owner.acquire()
@@ -279,15 +314,24 @@ def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sl
             source_manifest_sha256=data.get('_source_manifest_sha256')))
         app._initialize_current_run_evidence_boundary()
         app._DAILY_EXISTING_SANITY_ONLY = True
+        from maa_update_brief_v1 import observe,compact
+        observe(app,tasks=[row.get('task','') for row in rows])
+        updates=compact(getattr(app,'_RUN_SUMMARY',{}).get('maa_update_brief'))
+        if updates:state['maa_update']=updates
         try:
-            if not owner.start():
-                raise RuntimeError('环境未就绪，保留现场交AI')
+            from startup_transition_v1 import navigation_start
+            with navigation_start(app) if inspecting else nullcontext():
+                if not owner.start():
+                    raise RuntimeError('环境未就绪，保留现场交AI')
             if app._ensure_execution_plan('full') is None:
                 raise RuntimeError('本机任务/资源计划未通过')
             state['environment_ready']=True
             session.start_frame=capture('start')  # Same-owner home identity for one authorized transaction.
             perform(rows,finishing=auto_finish)
-            if auto_finish and (state['execution_vector']['business_complete'] or only_safe_deferrals(state)):
+            if (len(rows)==1 and rows[0]['task']=='mainline.inspect'
+                    and state['execution_vector']['business_complete']):
+                finish('finish_goal')
+            elif auto_finish and (state['execution_vector']['business_complete'] or only_safe_deferrals(state)):
                 finish('finish_goal')
         except Exception as exc:
             state.update(status='awaiting_ai', error=str(exc))
@@ -313,7 +357,12 @@ def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sl
                     raise ValueError('命令不属于本次会话')
                 if app._maa_task_queue_running() is not False:
                     raise ValueError('MAA仍在操作，不抢控制')
+                if inspecting and action in ('goal','run','tap','swipe'):
+                    raise ValueError('纯导航会话不追加业务或任意坐标，核原页面后 prepare 接续')
                 from ark_modules.core import batch_disposition
+                from receiver_resume_v1 import mismatched_steps
+                if action in ('goal','run','resume_remaining','finish','finish_goal','end') and mismatched_steps(state):
+                    raise ValueError('步骤和任务回执不一致，核原结果，不续派')
                 if action in ('goal','run','resume_remaining','finish','finish_goal','end') and any(
                         batch_disposition(v)=='reconcile_effect' for v in state['results'].values()):
                     raise ValueError('已提交效果未核实；先对账，不新增派发或收尾')
@@ -323,6 +372,8 @@ def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sl
                     raise ValueError('当前先接回首页并 prepare；原待核项不会计为完成')
                 if action in ('finish_goal', 'finish', 'end'):
                     finish(action,command.get('collection_key'))
+                    if command.get('source_daily_run_id') and action!='end':
+                        state['source_daily_run_id']=command['source_daily_run_id']
                     ack.save(dict(status='returned', result=state['status']))
                     break
                 if action == 'resume_remaining':
@@ -354,7 +405,11 @@ def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sl
                 elif action == 'prepare':
                     state['current_frame_seq']=None
                     sink.save(state)
-                    if not app._runtime_dependencies_ready() or app.goto_main_menu() is not True:
+                    if not app._runtime_dependencies_ready():
+                        raise ValueError('运行环境未核实')
+                    if inspecting:
+                        prepare_inspection(app,state,session)
+                    elif app.goto_main_menu() is not True:
                         raise ValueError('当前环境/首页仍未核验')
                     owner.ready = True
                     state['environment_ready']=True
@@ -381,7 +436,10 @@ def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sl
                             raise ValueError('拖动坐标必须在原图内')
                         app.swipe(*a, *b, 700)
                     elif action == 'home':
-                        app.goto_main_menu()
+                        if inspecting:
+                            from maa_mainline_index_v1 import inspection_home
+                            if not inspection_home(app):raise ValueError('首页未核实，不调用通用领奖回程')
+                        else:app.goto_main_menu()
                     app.wait(min(10, max(.5, float(command.get('wait', 1)))))
                     capture(action)
                 else:
@@ -396,10 +454,22 @@ def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sl
             state['status'] = 'deadline_reached_environment_preserved'
     finally:
         state['controller_released'] = owner.release()
+        if inspecting:
+            report=getattr(app,'_RUN_SUMMARY',{})
+            for name in ('manager_lifecycle','startup_frame_reuse','frame_timing'):
+                if report.get(name):state[name]=report[name]
         state['finished_at'] = datetime.now(timezone.utc).isoformat()
         state['execution_vector']=selected_result(state)
         state['business_complete']=state['execution_vector']['business_complete']
         sink.save(state)
+        parent=state.get('source_daily_run_id')
+        if parent and state['business_complete'] and state['controller_released'] and state['cleanup_verified']:
+            from daily_farm_closeout_v1 import link_completed
+            try:
+                joined=link_completed(app.BASE,parent,out)
+                print('ARK_FARM_LINK '+json.dumps(joined,ensure_ascii=False))
+            except (ValueError,KeyError,TypeError,AttributeError,OSError,IndexError):
+                print('ARK_FARM_LINK unverified: check original receipts; do not repeat')
         sources={row['inputs']['source_run_id'] for row in state['requested_steps']
                  if row['task']=='activity.finite_store'}
         if not daily_ui and len(sources)==1 and state['cleanup_verified'] and state['controller_released']:
@@ -419,10 +489,45 @@ def serve(app, rows, out, data, *, deadline=None, clock=time.time, sleep=time.sl
 
 
 def submit(out, command):
-    """A small command file, not a new owner or a completion receipt."""
-    from ark_modules.core import ReceiptStore
+    """Serialize producer checks and publish a complete command atomically."""
     out = Path(out)
+    if not (out/'receipt.json').is_file():raise ValueError('原会话回执缺失')
+    from task_axis_v1 import exclusive
+    with exclusive(out/'.submit.lock'):
+        return _submit_locked(out,command)
+
+
+def _submit_locked(out,command):
+    from ark_host.cooperation_v1 import atomic_json
     state = read(out / 'receipt.json')
+    if command.get('run_id',state['run_id'])!=state['run_id']:
+        raise ValueError('指令不属于本次会话')
+    command = dict(command, run_id=state['run_id'])
+    directory = out / 'commands'
+    request_id=command.get('request_id')
+    if request_id is not None:
+        if type(request_id) is not str or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}',request_id):
+            raise ValueError('request_id须为本次原指令的安全唯一标识')
+        comparable=dict(command)
+        for existing_path in directory.glob('*.json'):
+            if existing_path.name.endswith(('.ack.json','.result.json')):
+                continue
+            existing=read(existing_path)
+            if existing.get('request_id')!=request_id:
+                continue
+            if existing!=comparable:
+                raise ValueError('同一request_id内容冲突；先核原命令，不重投')
+            ack_path=existing_path.with_suffix('.ack.json')
+            ack=read(ack_path) if ack_path.exists() else None
+            if ack is not None and (not isinstance(ack,dict)
+                    or ack.get('run_id',state['run_id'])!=state['run_id']
+                    or ack.get('request_id',request_id)!=request_id):
+                # The command still exists. A foreign ack cannot make it
+                # complete, nor is it permission to submit a second command.
+                return dict(status='deduplicated_not_completed',command=str(existing_path),
+                            run_id=state['run_id'],ack=None,ack_conflict=True)
+            return dict(status='deduplicated_not_completed',command=str(existing_path),
+                        run_id=state['run_id'],ack=ack)
     if state.get('finished_at') or state.get('status') in ('closed', 'cleanup_partial'):
         raise ValueError('该会话已结束，不能向旧控制器提交')
     from tools.ark_cooperation_control import process_alive
@@ -436,17 +541,14 @@ def submit(out, command):
         validate(task, params)
         if BY_ID[task].route != 'session':
             raise ValueError('该目标需要独立宿主；先正常结束原会话再run')
-    command = dict(command, run_id=state['run_id'])
     if command.get('action') in ('tap','swipe'):
         seq=command.get('seq')
         if type(seq) is not int or ('current_frame_seq' in state and seq!=state['current_frame_seq']):
             raise ValueError('点按/拖动须绑定当前有效截图 seq；没有有效帧先 observe')
-    directory = out / 'commands'
     directory.mkdir(exist_ok=True)
     for ack in directory.glob('*.ack.json'):
         if read(ack).get('status') == 'dispatched':
             raise ValueError('前一动作尚未返回，先检查结果')
     name = directory / (str(time.time_ns()) + '-' + uuid4().hex[:8] + '.json')
-    with name.open('x', encoding='utf-8') as stream:
-        json.dump(command, stream, ensure_ascii=False, indent=2)
+    atomic_json(name,command)
     return dict(status='submitted_not_completed', command=str(name), run_id=state['run_id'])

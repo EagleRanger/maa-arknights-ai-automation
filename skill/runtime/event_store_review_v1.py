@@ -96,7 +96,8 @@ def _staged_skip(plan,record,folder):
     from event_shop_settlement_v1 import store_lock
     folder=Path(folder).resolve()
     proof=folder/'payment_resolution.json'
-    if not proof.is_file() or len(plan['tasks'])!=1 or len(plan['results'])!=1:return None
+    from event_shop_settlement_v1 import store_index
+    if not proof.is_file() or store_index(folder,plan) is None:return None
     if (folder.parent/'supervised_continuation.json').exists():return None
     payment=json.loads(proof.read_bytes())
     if payment.get('reason')=='finite_scan_only':
@@ -126,12 +127,125 @@ def _staged_skip(plan,record,folder):
     return dict(status='no_debit_verified',summary=text,items=[],run_id=plan['run_id'],evidence=str(proof))
 
 
-def store_feedback(outputs,run_id):
+def exchange_for_day(outputs,run_id,*,declared=None):
+    """Read the second shop independently. Missing, mixed and unknown never become a success."""
+    from ark_host.cooperation_v1 import read_message
+    from event_shop_settlement_v1 import store_lock,store_index
+    if not isinstance(run_id,str) or not re.fullmatch(r'[\w-]{1,120}',run_id):return
+    base=Path(outputs)/'daily_event_extras'
+    child=run_id+'-exchange'
+    path=base/child/'plan.json'
+    if not path.exists() and declared is None:return
+    def pending(reason):
+        return dict(event_id=child+':store:readback',event='needs_execution_ai',responsible='execution_ai',
+            action='readback_only',status='exchange_pending',plan_step=0,step='上一期活动商店',exchange_run=child,
+            evidence=str(path),reason=reason,next='只核上一期的任务、余额与原始付款；不要再买或重跑日常。')
+    try:
+        if path.resolve()!=base.resolve()/child/'plan.json':return pending('path_mismatch')
+        if declared is not None and (not isinstance(declared,dict) or
+                Path(declared.get('evidence','')).resolve()!=path.resolve()):
+            return pending('evidence_mismatch')
+        primary=read_message(base/run_id/'plan.json')
+        packet=read_message(path)
+        scope=packet.get('exchange') or {}
+        account=primary.get('account_scope')
+        if (not account or account.startswith('run:') or packet.get('account_scope')!=account
+                or scope.get('account')!=account or primary.get('run_id')!=run_id
+                or packet.get('parent_daily')!=run_id or packet.get('run_id')!=child
+                or not packet.get('event') or scope.get('event')!=packet['event']
+                or packet['event']==primary.get('event') or packet.get('backend')!='MAA.exe'):
+            return pending('exchange_identity')
+        folder=path.parent/'step-0'
+        if store_index(folder,packet)!=0:return pending('exchange_step')
+        lock,task=store_lock(folder)
+        if (task.get('exchange_window') is not True or task.get('finite_only') is not True
+                or not scope.get('stock') or scope['stock']!=task.get('progress_key')
+                or scope.get('closes')!=task['identity']['closes'] or lock.exists()):
+            return pending('exchange_stock_or_lock')
+        if (packet.get('earned_rewards') or {}).get('status')!='verified':return pending('unconfirmed_rewards')
+        if packet.get('status') not in ('effect_verified','verified_skip'):return pending('exchange_unsettled')
+        result=_single_store(outputs,child)
+        if result and result.get('status') in ('no_debit_verified','purchase_verified'):return result
+        row=packet['results'][0]
+        if not (folder/'action.json').exists() and row.get('submitted') is False and (
+                (row.get('status')=='account_budget_not_enabled' and scope.get('spending') is False)
+                or (row.get('status')=='verified_skip' and row.get('reason') in ('no_event_currency','no_affordable_offer')
+                    and (row.get('return_home') or {}).get('status')=='home_verified')):
+            return dict(status='verified_skip',run_id=child,summary=packet['event']+'：上期商店本轮未付款。')
+        return pending('exchange_proof')
+    except (ValueError,TypeError,KeyError,OSError,AttributeError,IndexError):
+        return pending('unreadable_exchange')
+
+def daily_store_feedback(outputs,run_id,*,reports):
+    if not any('exchange_tail' in (((r or {}).get('run_summary') or {}).get('event_toolbox_tail') or {})
+               for r in reports):
+        return store_feedback(outputs,run_id)
+    return store_feedback(outputs,run_id,reports=reports)
+
+
+def store_feedback(outputs,run_id,*,reports=()):
+    """Resolve every declared obligation, even if the linked plan was lost."""
+    main=_single_store(outputs,run_id)
+    links=[]
+    for report in reports:
+        tail=((report or {}).get('run_summary') or {}).get('event_toolbox_tail') or {}
+        if 'exchange_tail' in tail:
+            link=tail['exchange_tail'] or {}
+            if link not in links:links.append(link)
+    for link in links or [None]:
+        other=exchange_for_day(outputs,run_id,declared=link)
+        if other and other.get('event'):break
+    if not other:return main
+    if other.get('event'):
+        if main and main.get('event') and main.get('action')=='readback_only':return main
+        return other
+    if main and main.get('event'):return main
+    if not main:return other if other['status']!='verified_skip' else None
+    return dict(main,exchange_result=other,summary=main['summary']+' '+other['summary'])
+
+
+def _other_payment_owner(lock,checked):
+    """Explain a historical cross-day lock without treating it as a new order."""
+    from ark_host.cooperation_v1 import read_message
+    from event_shop_settlement_v1 import store_lock
+    try:
+        saved=read_message(lock)
+        if saved.get('status')!='submission_unsettled':return None
+        folder=Path(saved['step'])
+        area=lock.parent.parent.resolve()
+        if (not folder.is_absolute() or folder.resolve()!=folder or folder.parent.parent!=area
+                or folder==checked.resolve() or not re.fullmatch(r'[\w-]{1,120}',folder.parent.name)
+                or not re.fullmatch(r'step-\d+',folder.name)):return None
+        for name in (folder/'action.json',folder.parent/'plan.json'):
+            if not name.is_file() or name.resolve()!=name:return None
+        target,task=store_lock(folder)
+        if (target!=lock or task.get('id')!='SS@Store@Begin'
+                or (folder/'payment_resolution.json').exists()):return None
+        return dict(run_id=folder.parent.name,step=int(folder.name.split('-')[1]),
+                    evidence=str(folder/'action.json'))
+    except (KeyError,TypeError,ValueError,IndexError,AttributeError,OSError):
+        return None
+
+
+def _single_store(outputs,run_id):
     if not isinstance(run_id,str) or not re.fullmatch(r'[\w-]{1,120}',run_id):return None
     p=Path(outputs)/'daily_event_extras'/run_id/'plan.json'
     if not p.is_file():return None
     try:
         packet=json.loads(p.read_bytes())
+        request=packet.get('decision_request') or {}
+        if (packet.get('run_id')==run_id and packet.get('backend')=='MAA.exe'
+                and packet.get('status') in ('needs_identity_readback','needs_review')
+                and not packet.get('results') and request.get('event')==packet.get('event')
+                and request.get('kind')=='event_identity_or_board'
+                and re.fullmatch('[a-f0-9]{64}',str(request.get('request_key')))
+                and isinstance(request.get('required'),list) and request['required']
+                and not any(p.parent.glob('step-*/action.json'))):
+            return dict(event_id=run_id+':identity:'+request['request_key'][:16],
+                        action='identify_event',event='needs_execution_ai',responsible='execution_ai',
+                        status='readback_required',step=packet.get('event'),plan_step=0,
+                        required=request['required'][:5],reason=request.get('reason'),evidence=str(p),
+                        next='只核原活动缺失字段；不猜币种、不提交付款或战斗。')
         if packet.get('run_id')!=run_id or packet.get('backend')!='MAA.exe' or not packet.get('account_scope') or packet['account_scope'].startswith('run:'):return None
         for i,task in enumerate(packet.get('tasks',[])):
             if task.get('id')!='SS@Store@Begin' or task.get('kind')!='event_store' or task.get('finite_only') is not True:continue
@@ -174,14 +288,23 @@ def store_feedback(outputs,run_id):
                                 current_purchase_submitted=False,evidence=str(target),currency=identity['currency'],
                                 next='前次付款已对账；本轮商店尚未提交。继续当前已关联的有限库存步骤，不重复支付、不重跑日常。')
             readback=settled or journal.exists() or state in ('effect_verified','prior_payment_needs_readback','submission_unknown','gui_submitted_effect_pending')
+            origin=None
             if state in ('prepared','queue_not_idle') or rows[0].get('submitted') is True:
                 from event_shop_settlement_v1 import store_lock
                 try:
-                    locked=store_lock(journal.parent)[0].exists()
+                    lock=store_lock(journal.parent)[0]
+                    locked=lock.exists()
+                    if locked and not journal.exists() and rows[0].get('submitted') is False:
+                        origin=_other_payment_owner(lock,journal.parent)
                 except (KeyError,ValueError,OSError,TypeError,IndexError):
                     locked=True
                 readback=(readback or locked or rows[0].get('submitted') is not False
                           or journal.with_name('payment_resolution.json').exists())
+            if origin:
+                return dict(event_id=f'{run_id}:store:{i}:readback',event='needs_execution_ai',action='readback_only',
+                            responsible='execution_ai',plan_step=step,step=identity['name'],currency=identity['currency'],
+                            payment_origin=origin,evidence=str(target),current_purchase_submitted=False,
+                            next='本轮未付款。只核关联的原提交 '+origin['run_id']+'，不得重买。')
             return dict(event_id=f'{run_id}:store:{i}'+(':readback' if readback else ''),event='needs_execution_ai',
                         responsible='execution_ai',action='readback_only' if readback else 'verify_store',plan_step=step,step=identity['name'],evidence=str(target),
                         currency=identity['currency'],next=('只对原计划、支付记录和库存核账，不重发' if readback
@@ -219,7 +342,7 @@ def report_addendum(plan_path,step):
     run=row['verified_effect'].get('predecessor_run_id') or packet['run_id']
     if not isinstance(run,str) or not re.fullmatch(r'daily-\d{8}-[\w-]+',run):return None
     outputs=path.parents[2]
-    if store_feedback(outputs,run)!=receipt:return None  # never attach by date alone
+    if _single_store(outputs,run)!=receipt:return None  # never attach by date alone
     out=outputs/f'daily_report_{run}.store.md'
     body=('## 活动商店结算\n\n'+receipt['summary']+'\n\n'+
           '、'.join(f"{b['item']} ×{b['quantity']*b.get('pack',1)}" for b in receipt['items'])+

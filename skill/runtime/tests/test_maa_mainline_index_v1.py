@@ -99,6 +99,21 @@ def test_timeline_goes_to_default_once_not_looking_for_cards_there(monkeypatch,t
     app.swipe.assert_not_called()
 
 
+@pytest.mark.parametrize('chapter',range(1,10))
+def test_each_early_chapter_routes_from_grid_to_its_own_map_without_home_fallback(monkeypatch,tmp_path,chapter):
+    overview=[(f'EP{chapter:02d}',1499,185),('本章回想',177,180),BUTTON]
+    chapter_map=[('OPERATION',1200,620),(f'{chapter}-1',1240,653),
+                 ('当前进度',1626,963),('EPISODE',1630,992),(str(chapter),1629,1028)]
+    app=_app(tmp_path,{'overview':overview,'map':chapter_map})
+    app.shot=Mock(side_effect=['overview','map'])
+    monkeypatch.setattr(m,'grid_action',lambda *a:(('chapter_card',chapter),'tap',(862,233)))
+    assert m.navigate(app,chapter,'grid',GRID) is True
+    assert [call.args for call in app.tap.call_args_list]==[(862,233),(1700,925)]
+    app.back.assert_not_called()
+    app.swipe.assert_not_called()
+    app._event_page_attention.assert_not_called()
+
+
 def test_saved_ep02_route_through_real_receiver(monkeypatch):
     """Replay the real frames and official templates; no device, GUI or MAA task."""
     import arknights_daily_runtime_v12 as receiver
@@ -173,7 +188,8 @@ def test_wrong_arrival_map_retains_scene_without_repeating_inputs(monkeypatch,tm
 
 
 @pytest.mark.parametrize('state', ['terminal_list','act2_select','chapter_overview','chapter_map'])
-def test_named_mainline_consumer_enters_selector_once_from_existing_page(monkeypatch,state):
+@pytest.mark.parametrize('chapter',range(1,10))
+def test_named_mainline_consumer_enters_early_chapter_normal_detail_once(monkeypatch,state,chapter):
     import arknights_daily_runtime_v12 as app
     from receiver_operations_v1 import binding
 
@@ -181,19 +197,20 @@ def test_named_mainline_consumer_enters_selector_once_from_existing_page(monkeyp
         pass
 
     actions = []
-    def goto(chapter, *, from_chapter):
-        assert chapter == 2 and from_chapter
-        actions.append('verified_ep02')
+    stage=f'{chapter}-1'
+    def goto(actual_chapter, *, from_chapter):
+        assert actual_chapter == chapter and from_chapter
+        actions.append(f'verified_ep{chapter:02d}')
         return True
 
-    def select(chapter, stage, *, force_replay, strict_named_normal):
-        assert (chapter,stage,force_replay,strict_named_normal) == (2,'2-1',True,True)
-        actions.append('select_2-1')
+    def select(actual_chapter, actual_stage, *, force_replay, strict_named_normal):
+        assert (actual_chapter,actual_stage,force_replay,strict_named_normal) == (chapter,stage,True,True)
+        actions.append(f'select_{stage}')
         raise ReachedExactSelector
 
     for name, value in dict(load_progress=dict, _RUN_SUMMARY={}, get_state=lambda:state,
                             log=Mock(), check_stall=lambda _:False, goto_chapter=goto,
-                            _official_named_normal_stage_id=lambda _: 'main_02-01',
+                            _official_named_normal_stage_id=lambda _: f'main_{chapter:02d}-01',
                             verify_stage_cleared=lambda *args:(False,False),
                             _find_and_enter_stage=select).items():
         monkeypatch.setattr(app,name,value)
@@ -201,8 +218,8 @@ def test_named_mainline_consumer_enters_selector_once_from_existing_page(monkeyp
     monkeypatch.setattr(app,'back',back)
     _, route = binding('mainline.stage')
     with pytest.raises(ReachedExactSelector):
-        route(N(app=app),{'stage':'2-1','layer':'normal','max_attempts':1},None,None,None)
-    assert actions == ['verified_ep02','select_2-1']
+        route(N(app=app),{'stage':stage,'layer':'normal','max_attempts':1},None,None,None)
+    assert actions == [f'verified_ep{chapter:02d}',f'select_{stage}']
     back.assert_not_called()
 
 
@@ -306,3 +323,71 @@ def test_reclamation_uses_same_theme_navigator_and_preserves_save(monkeypatch,tm
     assert not app.goto_reclamation_tales_main()
     nav.assert_called_once_with(initial=dict(items=TERMINAL,screenshot='terminal.png'))
     click.assert_not_called()
+
+
+def test_named_mainline_consumer_enters_selector_once_from_existing_page(monkeypatch):
+    """The existing map can go straight through the real selector, not through home."""
+    from receiver_operations_v1 import binding
+    import arknights_daily_runtime_v12 as app
+    entered=[]
+    class AtFormation(Exception):pass
+    def inspect(ch,stage,*,verified_start):
+        entered.append((ch,stage,verified_start))
+        raise AtFormation()
+    tap=Mock()
+    deny=Mock(side_effect=AssertionError('no home, team or other action'))
+    frames={'map':MAP+[('2-2',837,522)],'detail':[('2-2',1425,143),('开始行动',1663,965)]}
+    for k,v in dict(load_progress=dict,_RUN_SUMMARY={},get_state=lambda:'chapter_map',
+                    shot=lambda tag:'detail' if tag.startswith('named_mainline_detail') else 'map',
+                    ocr=lambda f:frames[f],ocr_text=lambda f:'地图 2-2',handle_popups=Mock(),
+                    _official_named_normal_stage_id=lambda _: 'main_02-01',
+                    verify_stage_cleared=lambda *a:(False,False),check_stall=lambda _:False,
+                    tap=tap,back=deny,swipe=deny,goto_main_menu=deny,wait=Mock(),log=Mock(),
+                    _enter_formation=inspect,run_maa_copilot=deny,_event_page_attention=deny).items():
+        monkeypatch.setattr(app,k,v)
+    _,route=binding('mainline.stage')
+    with pytest.raises(AtFormation):
+        route(N(app=app),dict(stage='2-2',layer='normal',max_attempts=1),None,None,None)
+    tap.assert_called_once_with(837,522)
+    assert entered==[(2,'2-2',(1663,965))]
+    deny.assert_not_called()
+
+
+def test_late_chapter_grid_requires_consistent_badge_and_title(tmp_path,monkeypatch):
+    """End-to-end grid route, including geometry, not a preselected coordinate."""
+    import cv2,numpy as np
+    image=np.zeros((1080,1920,3),np.uint8)
+    for x,y,w,h in ((329,279,12,24),(345,279,14,24),(327,306,11,24),(345,306,14,24)):
+        image[y:y+h,x:x+w]=255
+    image[291:303,352:359]=0  # P's lower stem
+    grid=tmp_path/'grid.png'
+    cv2.imencode('.png',image)[1].tofile(str(grid))
+    app=_app(tmp_path,{'overview':[('EP10',1498,222),BUTTON],
+                         'map':[('10-2',1062,421),('当前进度',1624,962),('EPISODE',1626,990),('10',1625,1023)]})
+    app.CHAPTER_NAMES={10:'破碎日冕',12:'惊霆无声'}
+    app._ocr_engine=N(text_recognizer=lambda crops:([('10',.999)]*len(crops),0))
+    assert m._badges(image)==[(344,319)]
+    assert m.navigate(app,10,str(grid),GRID+[('破碎日冕',232,247)])
+    assert app.tap.call_count==2 and app.tap.call_args_list[0].args[0]<400
+    assert not m._numbered_card(app,str(grid),GRID+[('惊霆无声',232,247)],tmp_path,10)
+
+
+def test_switches_only_the_current_environment(tmp_path):
+    """Already-selected layer at the actual route entry must require no input."""
+    app=_app(tmp_path,{})
+    rows=[('10-3',1331,457),('当前进度',1625,963),('EPISODE',1629,991),('10',1627,1026),('标准实战环境',277,965)]
+    assert m.switch_environment(app,10,'normal',('map',rows))==('map',rows)
+    assert not m.switch_environment(app,11,'normal',('map',rows))
+    assert not m.switch_environment(app,10,'normal',('map',rows+[('开始行动',1720,973)]))
+    app.shot.assert_not_called()
+    app.tap.assert_not_called()
+
+
+def test_never_repeats_an_unconfirmed_environment_choice(tmp_path):
+    """The engine may take control as the menu opens. Don't touch the new owner."""
+    labels=[('10-3',1331,457),('当前进度',1625,963),('EPISODE',1629,991),('10',1627,1026)]
+    app=_app(tmp_path,{'menu':labels+[('标准实战环境',670,965),('剧情',193,1040),('磨难',847,1040)]})
+    app._maa_task_queue_running.side_effect=[False,True]
+    with pytest.raises(RuntimeError,match='owns'):
+        m.switch_environment(app,10,'hard',('map',labels+[('标准实战环境',277,965)]))
+    app.tap.assert_called_once_with(277,965)

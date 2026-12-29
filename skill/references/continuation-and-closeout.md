@@ -1,5 +1,9 @@
 # 中断后接着做，还是已经做完？
 
+**玩家中途改主意**：完整日常用 `python ark.py axis --run-id 原编号` 看当前修订。只对明确改令追加 `--revision 当前修订 --request-id 原消息编号 --source player --action 动作`。动作可用 `pause/resume`、`hold-farm/unhold-farm`、`harvest/cancel-insert`，或 `material --target 本期材料ID`。只影响还没派发的批次。暂停不退出，收菜仅处理免费通知，不换班、不加速。遇到 `identify_event` 只核 `required` 中缺的当期资料，不提交战斗或购买。
+
+**同号重送**：指定模块的 `append/continue/action/resume/finish` 支持 `--request-id`。重复送达查原命令和 ack，收到命令不代表业务已完成。明确是补原日常的同一活动、同一关卡时，用补做会话的 `finish --output 原目录 --source-run-id 原日常编号`，按原账核对，不修改原日报。
+
 在原安装的 `runtime` 运行 `python ark.py current`，只读进度，不开游戏。当前 AI 按返回的任务类型处理；“原会话”指运行中的脚本和它的输出目录，不是另一位 AI。
 
 **完整日常**：`wait` 等运行响应；`review_current_scene` 按 [Windows 接回](windows-portability.md) 核本次事件；`readback_only` 或 `reconcile_only` 只核原效果；`verify_cleanup` 核退出；`review_remaining` 只查未完项；`report` 直接告诉玩家结果。不要把模块的 finish 发给日常。没有原编号时先找用户指定的原安装，不能以“继续”为由启动新日常。

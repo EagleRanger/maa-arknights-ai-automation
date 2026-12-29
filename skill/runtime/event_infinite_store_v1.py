@@ -467,9 +467,10 @@ def reconcile_pending(folder,engine,*,apply=False):
     row=read_message(journal)
     def require(ok):
         if not ok:raise ValueError('原单、支付锁或逐笔实图不符；不作核销')
-    require(folder.name=='step-0' and packet.get('tasks')==[task] and
-            len(packet.get('results',[]))==1 and packet['backend']=='MAA.exe')
-    result=packet['results'][0]
+    from event_shop_settlement_v1 import store_index
+    index=store_index(folder,packet)
+    require(index is not None and packet['backend']=='MAA.exe')
+    result=packet['results'][index]
     token=dict(step=str(folder),status='submission_unsettled')
     require(read_message(lock)==token and not (folder/'payment_resolution.json').exists()
             and row.get('kind')=='infinite_material' and row['run_id']==run
@@ -533,7 +534,8 @@ def reconcile_pending(folder,engine,*,apply=False):
     updated=dict(row,status='effect_verified',submitted=True,pending=None,orders=items,
                  after=items[-1]['shelf'],verified_effect=effect)
     atomic_json(journal,updated)
-    atomic_json(plan,dict(packet,status='effect_verified',results=[dict(updated,id=task['id'])]))
+    atomic_json(plan,dict(packet,status='effect_verified',
+                         results=[*packet['results'][:index],dict(updated,id=task['id'])]))
     resolved(folder,proof)
     return proof
 

@@ -71,3 +71,103 @@ def affair_progress(app, path, rows):
         previous=current;prev_frame=str(frame)
         if i<2:app.wait(.65)
     return None
+
+
+def weekly_chain(log):
+    """Use only one native Fight. A completed queue is never weekly progress."""
+    import json
+    from ark_modules.run_accounting import CALLBACK
+    owner = None
+    info = None
+    for line in (log or '').splitlines():
+        if 'append_callback |' not in line:
+            continue
+        match = CALLBACK.match(line)
+        if not match:
+            if info is not None and ('Error' in line or 'TaskChainStart' in line):
+                info['uncertain'] = True
+            continue
+        _, pid, kind, body = match.groups()
+        try:
+            entry = json.loads(body)
+        except ValueError:
+            if info is not None:
+                info['uncertain'] = True
+            continue
+        if not isinstance(entry,dict) or entry.get('taskchain') != 'Fight':
+            continue
+        key = (pid,entry.get('taskid'),entry.get('uuid'))
+        if kind == 'TaskChainStart':
+            owner = key
+            info = dict(pid=pid, taskid=key[1], complete=False, errors=[], readings=[],
+                        uncertain=type(key[1]) is not int or not key[2])
+            continue
+        if info is None or owner != key:
+            continue
+        if kind in ('TaskChainError', 'TaskChainStopped', 'SubTaskError'):
+            first = entry.get('first')
+            probe = (kind=='SubTaskError' and entry.get('subtask')=='ProcessTask'
+                     and first==['LastBattleStageName'] and not info['readings'])
+            info['errors'].append('LastBattleStageName' if probe else kind)
+            if kind!='SubTaskError':
+                info['uncertain'] = True
+        elif kind == 'TaskChainCompleted':
+            info['complete'] = True
+        elif kind == 'SubTaskExtraInfo' and entry.get('what')=='StageDrops':
+            details=entry.get('details')
+            pair=details.get('annihilation_weekly_process') if isinstance(details,dict) else None
+            if pair is None:
+                continue
+            prior = info['readings']
+            if (not isinstance(pair,list) or len(pair)!=2 or any(type(x) is not int for x in pair)
+                    or not (0<=pair[0]<=pair[1] and 1000<=pair[1]<=9999)
+                    or info['complete'] or (prior and (pair[1]!=prior[-1][1] or pair[0]<prior[-1][0]))):
+                info['uncertain'] = True
+                continue
+            prior.append(pair)
+    if not info:
+        return None, {}
+    readings=info['readings']
+    pair=tuple(readings[-1]) if readings and not info['uncertain'] else None
+    info['probe_recovered']=bool(pair and pair[0]==pair[1] and info['complete']
+                                 and set(info['errors'])=={'LastBattleStageName'})
+    return pair, info
+
+
+from contextlib import contextmanager
+from unittest.mock import patch
+
+
+@contextmanager
+def weekly_feedback(app):
+    """Localize the legacy substring warning; keep native errors and the visual fallback."""
+    run=getattr(app,'mode_annihilation',None)
+    if not callable(run) or not callable(getattr(app,'_parse_annihilation_weekly_progress',None)):
+        yield
+        return
+    log = app.log
+
+    def parse(raw):
+        pair, info = weekly_chain(raw)
+        result = app._RUN_SUMMARY.get('annihilation')
+        if isinstance(result,dict):
+            result['weekly_chain'] = info
+            if pair:
+                result['evidence'] = 'MAA本轮同一Fight的合成玉周进度'
+        return pair
+
+    def report(message,*args,**kwargs):
+        if isinstance(message,str) and 'MAA剿灭链内部出现导航/子任务错误' in message:
+            result = app._RUN_SUMMARY.get('annihilation') or {}
+            chain = result.get('weekly_chain') or {}
+            if chain.get('probe_recovered'):
+                result.pop('maa_navigation_error',None)
+                earned,cap = chain['readings'][-1]
+                return log(f'[剿灭] 上次关卡名称未读到，同队列后续确认周报酬 {earned}/{cap}，无需重试')
+        return log(message,*args,**kwargs)
+
+    def scoped(*args,**kwargs):
+        with patch.object(app,'_parse_annihilation_weekly_progress',parse),patch.object(app,'log',report):
+            return run(*args,**kwargs)
+    with patch.object(app,'mode_annihilation',scoped):
+        yield

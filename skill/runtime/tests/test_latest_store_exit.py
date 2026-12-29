@@ -140,3 +140,25 @@ def test_minimized_manager_uses_restore_bounds_without_foreground(tmp_path,monke
     if case=='other_vm':assert result=='shared_in_use'
     if case in ('preexisting','no_record','pid_reused'):assert result=='not_owned'
     if case not in ('other_vm','pid_reused'):assert not shutdown.manager_record(app).exists()
+
+
+def test_manager_inventory_uses_target_executable_not_a_fixed_maa_name(tmp_path,monkeypatch):
+    import ctypes,psutil
+    from pathlib import Path
+    import maa_window_handle_v2 as native
+    target=tmp_path/'MuMuNxMain.exe'
+    programs=[target,tmp_path/'MAA.exe',tmp_path/'other'/'MuMuNxMain.exe']
+    procs=[NS(pid=k,info={'name':p.name.lower(),'exe':str(p)}) for k,p in enumerate(programs,10)]
+    procs.append(NS(pid=13,info={'name':None,'exe':None}))
+    monkeypatch.setattr(psutil,'process_iter',lambda *_:procs)
+    # Only mock OS calls. Exercise the actual imported inventory from the caller.
+    user=Mock()
+    user.EnumWindows.side_effect=lambda cb,_:[cb(i,0) for i in range(10,14)]
+    user.GetWindowThreadProcessId.side_effect=lambda h,p:setattr(p._obj,'value',h)
+    user.GetWindowTextW.side_effect=lambda h,p,n:setattr(p,'value','MuMu模拟器' if h!=11 else 'MAA 6')
+    user.GetWindow.return_value=0
+    user.IsWindowVisible.return_value=user.IsWindowEnabled.return_value=1
+    monkeypatch.setattr(ctypes,'windll',NS(user32=user),raising=False)
+    if not hasattr(ctypes,'WINFUNCTYPE'):monkeypatch.setattr(ctypes,'WINFUNCTYPE',ctypes.CFUNCTYPE,raising=False)
+    assert [r['pid'] for r in shutdown.windows(target)]==[10]
+    assert [r['pid'] for r in native.inventory(programs[1])]==[11]

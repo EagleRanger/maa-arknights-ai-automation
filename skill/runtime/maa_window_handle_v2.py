@@ -20,7 +20,7 @@ def inventory(executable):
     pids=set()
     for proc in psutil.process_iter(['pid','name','exe']):
         try:
-            if proc.info['name'].lower()=='maa.exe' and Path(proc.info['exe']).resolve()==target:
+            if (proc.info['name'] or '').casefold()==target.name.casefold() and Path(proc.info['exe']).resolve()==target:
                 pids.add(proc.pid)
         except (OSError,psutil.Error,TypeError):pass
     u=ctypes.windll.user32

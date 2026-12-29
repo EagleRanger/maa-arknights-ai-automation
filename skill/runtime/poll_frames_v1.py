@@ -1,5 +1,6 @@
 """Opt-in, two-frame ADB polling. Legacy shot() stays a file API."""
 from contextlib import ExitStack, contextmanager
+from contextlib import nullcontext
 from hashlib import sha256
 from pathlib import Path
 import os
@@ -25,13 +26,18 @@ def _decoded_and_png(app):
     # Do not create a new MAA connection or pick a different device/backend.
     if getattr(app,'SCRIPT_SCREENSHOT_BACKEND',None)!='adb':
         return None,None
+    tracker=getattr(getattr(app,'_frame_pipeline',None),'t',None)
+    clock=tracker.measure if tracker is not None else lambda name:nullcontext()
     try:
-        r=subprocess.run([app.ADB,'-s',app.DEVICE,'exec-out','screencap','-p'],
-            capture_output=True,timeout=10,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        with clock('adb_capture'):
+            r=subprocess.run([app.ADB,'-s',app.DEVICE,'exec-out','screencap','-p'],
+                capture_output=True,timeout=10,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         if (r.returncode or len(r.stdout)<24 or not r.stdout.startswith(b'\x89PNG\r\n\x1a\n')
                 or r.stdout[12:16]!=b'IHDR' or struct.unpack_from('>II',r.stdout,16)!=(1920,1080)):
             return None,None
-        img=cv2.imdecode(np.frombuffer(r.stdout,np.uint8),cv2.IMREAD_COLOR)
+        if not r.stdout.endswith(b'IEND\xaeB`\x82'):return None,None
+        with clock('decode'):
+            img=cv2.imdecode(np.frombuffer(r.stdout,np.uint8),cv2.IMREAD_COLOR)
         if img is not None and img.shape==(1080,1920,3):
             return img,r.stdout
     except (OSError,subprocess.TimeoutExpired,cv2.error):
@@ -100,6 +106,30 @@ def record_verified_stage(app,fn,prefix):
                 if p:saved[k]=p
         return result
     return verify
+
+
+def record_activity_claim(app,fn):
+    """Keep the last decision pair only for a real claim, not all debug captures."""
+    from collections import deque
+    from functools import wraps
+    import re
+    @wraps(fn)
+    def call(*args,**kwargs):
+        frames=deque(maxlen=2)
+        shot=app.shot
+        def observe(name='s',*a,**kw):
+            path=shot(name,*a,**kw)
+            if path and re.fullmatch(r'event_task_claim_\d+',str(name)):frames.append((name,str(path)))
+            return path
+        with patch.object(app,'shot',observe):
+            result=fn(*args,**kwargs)
+        row=(getattr(app,'_RUN_SUMMARY',{}).get('event') or {}).get('task_rewards') or {}
+        if (result is True and row.get('status')=='completed' and type(row.get('claimed_buttons')) is int
+                and row['claimed_buttons']>0 and hasattr(app,'SCREEN_DIR') and hasattr(app,'OUTPUT_DIR') and len(frames)==2 and frames[0][1]!=frames[1][1]):
+            kept=[dict(tag=tag,source=path,archive=key_picture(app,path)) for tag,path in frames]
+            if all(f['archive'] for f in kept):row['retained_board_frames']=kept
+        return result
+    return call
 
 
 def record_verified_reward(app,fn):
@@ -178,8 +208,108 @@ def startup(app):
 
 
 @contextmanager
+def state_frame(app):
+    """One recognition per state capture, never across a new shot, input or state call."""
+    original=app.get_state
+    def state(*args,**kw):
+        shot,ocr=app.shot,app.ocr
+        current=None
+        value=None
+        def capture(*a,**k):
+            nonlocal current,value
+            current=value=None
+            path=shot(*a,**k)
+            if path and (a[0] if a else k.get('tag'))=='state':current=path
+            return path
+        def read(path,*a,**k):
+            nonlocal value
+            if not current or path!=current or a or k:return ocr(path,*a,**k)
+            if value is not None:
+                stats=app._RUN_SUMMARY.setdefault('home_state_frame_reuse',{})
+                stats['ocr_saved']=stats.get('ocr_saved',0)+1
+                return list(value)
+            rows=ocr(path)
+            if isinstance(rows,list):value=list(rows)
+            return rows
+        with patch.object(app,'shot',capture),patch.object(app,'ocr',read):
+            return original(*args,**kw)
+    with patch.object(app,'get_state',state):yield
+
+
+@contextmanager
+def ready_ocr(app):
+    """Surface the first startup error before login. Never replay an OCR action."""
+    import time
+    launch=app.ensure_env
+    def ensure(*a,**kw):
+        engine=getattr(app,'_ocr_engine',None)
+        worker=getattr(engine,'worker',None)
+        cfg=getattr(worker,'config',None)
+        # A lazy, owned PP-OCR worker loads hundreds of libraries on cold
+        # storage. Let it finish once, before launching the emulator. Never
+        # extend the per-image timeout, restart a dead worker or retry input.
+        if (isinstance(cfg,dict) and cfg.get('model')=='PP-OCRv6-small'
+                and callable(getattr(worker,'start',None)) and getattr(app,'_RUN_MUTEX_HANDLE',None)):
+            note=app._RUN_SUMMARY.setdefault('ocr_startup',{})
+            if note.get('status')=='failed':
+                raise RuntimeError('OCR startup already failed; no new game input')
+            if getattr(worker,'process',None) is not None and worker.process.poll() is not None:
+                note.update(status='failed',reason='ocr_worker_exited')
+                raise RuntimeError('OCR worker exited; no blind restart')
+            if note.get('status')!='ready' or getattr(worker,'process',None) is None:
+                t=time.monotonic()
+                original=cfg['startup_timeout']
+                read_limit=cfg['request_timeout']
+                note.update(status='starting',before_login=True,request_timeout=cfg.get('request_timeout'))
+                try:
+                    cfg['startup_timeout']=max(180,original)
+                    worker.start()
+                    if not (worker.ready or {}).get('ready'):
+                        raise RuntimeError('OCR startup handshake not ready')
+                    note['ready_seconds']=round(time.monotonic()-t,3)
+                    if worker.sequence==0:
+                        # Force lazy detector / recognizer imports now, with
+                        # a tiny in-memory fixture, never a live screenshot.
+                        import cv2,numpy as np
+                        fixture=np.full((128,420,3),255,np.uint8)
+                        cv2.putText(fixture,'START',(32,90),cv2.FONT_HERSHEY_SIMPLEX,2.5,(0,0,0),5)
+                        cfg['request_timeout']=max(read_limit,150)
+                        rows,_=engine(fixture)
+                        if not isinstance(rows,(list,tuple)):raise RuntimeError('invalid OCR probe result')
+                        note['warmup_seconds']=round(time.monotonic()-t-note['ready_seconds'],3)
+                    note.update(status='ready',worker_pid=worker.ready.get('pid'))
+                except Exception as exc:
+                    note.update(status='failed',reason=str(exc)[:240],game_started=False)
+                    raise
+                finally:
+                    cfg['startup_timeout']=original
+                    cfg['request_timeout']=read_limit
+                    note['elapsed_seconds']=round(time.monotonic()-t,3)
+        return launch(*a,**kw)
+    with patch.object(app,'ensure_env',ensure):yield
+
+
+@contextmanager
 def boundary(app):
     with ExitStack() as stack:
+        from frame_pipeline_v1 import boundary as perception, Recognizer
+        stack.enter_context(perception(app))
+        from maa_stable_features_v1 import gui_resources,with_efficiency
+        if callable(getattr(app,'_maa_install_root',None)):
+            stack.enter_context(gui_resources(app))
+        if callable(getattr(app,'build_maa_daily_stage_tip',None)):
+            stack.enter_context(patch.object(app,'build_maa_daily_stage_tip',
+                                             with_efficiency(app,app.build_maa_daily_stage_tip)))
+        claim=getattr(app,'claim_event_task_rewards',None)
+        if callable(claim) and callable(getattr(app,'shot',None)):
+            stack.enter_context(patch.object(app,'claim_event_task_rewards',record_activity_claim(app,claim)))
+        if callable(getattr(app,'ensure_env',None)):
+            stack.enter_context(ready_ocr(app))
+        # The scoped recognizer already shares successful pixels. A second,
+        # path-only cache would bypass its input and model invalidations.
+        if (not isinstance(getattr(app,'_ocr_engine',None),Recognizer)
+                and all(callable(getattr(app,k,None)) for k in ('get_state','shot','ocr'))):
+            stack.enter_context(state_frame(app))
         if hasattr(app,'NAV_DEBUG_MAX_BYTES'):
             stack.enter_context(patch.object(app,'NAV_DEBUG_MAX_BYTES',min(800_000_000,app.NAV_DEBUG_MAX_BYTES)))
         for name,prefix in [('verify_event_stage_cleared','event_verify_detail_'),
